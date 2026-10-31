@@ -8,9 +8,11 @@ const net = require('net');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const { spawn } = require('child_process');
 const { loadSslOptions, allowPlaintext } = require('./ssl');
 const { render: renderTemplate, placeholders: templatePlaceholders,
   isSafeRelative } = require('./template');
+const audit = require('./audit');
 
 process.title = 'wslogin-receiver';
 
@@ -97,6 +99,236 @@ console.log('receiver data_dir=' + dataDir + ' max_size=' + maxSize
   + ' require_hostkey=' + requireHostkey);
 console.log('receiver_active_template=' + activeTemplate);
 console.log('receiver_store_template=' + storeTemplate);
+
+// Audit server: signatures on announces are verified against stored per-host
+// pubkeys (the audit server holds public keys only), every accepted node and
+// every non-append transition is recorded in an append-only JSONL ledger per
+// host, and audit features stay off unless configured.
+var auditRequireSig = configBool('audit_require_signature', false);
+var auditPubkeyDir = path.resolve(__dirname,
+  String(config.audit_pubkey_dir || config.receiver_data_dir || 'uploads'));
+var auditLedgerDir = path.resolve(__dirname,
+  String(config.audit_ledger_dir || config.receiver_data_dir || 'uploads'));
+var alertCommand = config.audit_alert_command
+  ? String(config.audit_alert_command).trim() : '';
+var auditActive = auditRequireSig || alertCommand !== ''
+  || 'audit_pubkey_dir' in config || 'audit_ledger_dir' in config;
+var LEDGER_EVENTS = ['accepted', 'append', 'fork', 'shrink', 'corrupt',
+  'deleted', 'finished', 'chain_mismatch'];
+var LEDGER_ALERTS = ['fork', 'shrink', 'chain_mismatch'];
+var LEDGER_QUEUE_MAX = 1000;
+var LEDGER_RETRY_BASE_MS = 1000;
+var LEDGER_RETRY_MAX_MS = 60000;
+var chainHeads = new Map(); // hostname/username/session -> {digest, size}
+var ledgerQueues = new Map(); // hostname -> [rows], null entries are dropped
+var ledgerRetries = new Map(); // hostname -> next backoff ms
+var ledgerTimers = new Map(); // hostname -> timer
+
+function canonicalFromAnnounce(m) {
+  return {sigver: m.sigver, hostname: m.hostname, username: m.username,
+    session: m.session, kind: m.kind, size: m.size, sha256: m.sha256,
+    offset: m.offset, startdate: m.startdate, finished: m.finished,
+    prev: m.prev};
+}
+
+function canonicalFromRow(row) {
+  return {sigver: row.sigver, hostname: row.host, username: row.user,
+    session: row.session, kind: row.kind, size: row.size, sha256: row.sha256,
+    offset: row.offset, startdate: row.startdate, finished: row.finished,
+    prev: row.prev};
+}
+
+function headFor(host, user, session) {
+  return chainHeads.get(host + '/' + user + '/' + session) || null;
+}
+
+// The state reply carries our chain head when a signed announce commits to a
+// different one: the server's chain wins and the uploader adopts it for
+// subsequent signatures.
+function chainField(message, announcedPrev) {
+  if (!auditActive) return undefined;
+  var head = headFor(message.hostname, message.username, message.session);
+  if (!head) return undefined;
+  if ((announcedPrev == null ? null : announcedPrev) === head.digest) {
+    return undefined;
+  }
+  return head.digest;
+}
+
+function setHead(host, user, session, canonical) {
+  chainHeads.set(host + '/' + user + '/' + session,
+    {digest: audit.nodeDigest(canonical), size: canonical.size});
+}
+
+function storedPubkey(hostname, keyid) {
+  var file = path.join(auditPubkeyDir, hostname, 'pubkeys', keyid);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return fs.readFileSync(file);
+  } catch (error) {
+    return undefined; // unreadable
+  }
+}
+
+// Returns an error string (reject, retryable:false) or {verified: true|false|null}.
+// A signature that is claimed must verify when the audit server requires
+// signatures; without the requirement a claim it cannot back is accepted as
+// unsigned (verified:false), never as verified.
+function checkSignature(message) {
+  var claimed = message.sigver != null || message.prev != null
+    || message.sig != null;
+  if (!claimed) {
+    return auditRequireSig ? 'signature required' : {verified: null};
+  }
+  if (!audit.isValidSigver(message.sigver || '')
+      || !audit.isValidPrev(message.prev == null ? null : message.prev)
+      || !audit.isValidSig(message.sig || '')) {
+    return auditRequireSig ? 'bad signature fields' : {verified: false};
+  }
+  var key = storedPubkey(message.hostname,
+    message.sigver.slice('ed25519-v1/'.length));
+  if (key === undefined) return auditRequireSig ? 'cannot read pubkey' : {verified: false};
+  if (key === null) return auditRequireSig ? 'unknown keyid' : {verified: false};
+  var keyid = audit.keyId(key);
+  if (keyid !== message.sigver.slice('ed25519-v1/'.length)) {
+    return auditRequireSig ? 'pubkey does not match keyid' : {verified: false};
+  }
+  return audit.verify(key, canonicalFromAnnounce(message), message.sig)
+    ? {verified: true}
+    : (auditRequireSig ? 'bad signature' : {verified: false});
+}
+
+function runAlert(event, meta) {
+  if (!alertCommand || LEDGER_ALERTS.indexOf(event) === -1) return;
+  try {
+    var child = spawn('/bin/sh', ['-c', alertCommand, 'audit-alert', event,
+      meta.hostname || '', meta.username || '', meta.session || ''],
+      {stdio: 'ignore', cwd: __dirname});
+    if (child.unref) child.unref();
+  } catch (error) {
+    console.error('alert command failed: ' + error.message);
+  }
+}
+
+function ledgerFile(hostname) {
+  return path.join(auditLedgerDir, hostname, 'ledger.jsonl');
+}
+
+function ledgerWriteRow(hostname, row) {
+  if (!auditActive) return;
+  var queue = ledgerQueues.get(hostname) || [];
+  ledgerQueues.set(hostname, queue);
+  queue.push(row);
+  if (queue.length > LEDGER_QUEUE_MAX) {
+    // overflow: collapse to a summary row at the next successful write
+    console.error('ledger queue for ' + hostname + ' overflowed, dropping '
+      + (queue.length - 1) + ' row(s)');
+    ledgerQueues.set(hostname, [queue[queue.length - 1]]);
+    queue = ledgerQueues.get(hostname);
+  }
+  flushLedger(hostname);
+}
+
+function flushLedger(hostname) {
+  var queue = ledgerQueues.get(hostname);
+  if (!queue || queue.length === 0) return;
+  try {
+    var lines = '';
+    for (var i = 0; i < queue.length; i++) {
+      if (queue[i] != null) lines += JSON.stringify(queue[i]) + '\n';
+    }
+    if (lines !== '') {
+      fs.mkdirSync(path.join(auditLedgerDir, hostname), {recursive: true});
+      fs.appendFileSync(ledgerFile(hostname), lines);
+    }
+    ledgerQueues.delete(hostname);
+    ledgerRetries.delete(hostname);
+    var timer = ledgerTimers.get(hostname);
+    if (timer) { clearTimeout(timer); ledgerTimers.delete(hostname); }
+  } catch (error) {
+    console.error('cannot write ' + ledgerFile(hostname) + ': ' + error.message);
+    var wait = Math.min(LEDGER_RETRY_MAX_MS,
+      (ledgerRetries.get(hostname) || LEDGER_RETRY_BASE_MS) * 2);
+    ledgerRetries.set(hostname, wait);
+    if (!ledgerTimers.has(hostname)) {
+      var retry = setTimeout(function() {
+        ledgerTimers.delete(hostname);
+        flushLedger(hostname);
+      }, wait);
+      if (retry.unref) retry.unref();
+      ledgerTimers.set(hostname, retry);
+    }
+  }
+}
+
+// event: accepted|append|fork|shrink|corrupt|deleted|finished|chain_mismatch.
+// Node events carry the canonical fields of the accepted announce; audit
+// events carry the identity plus what happened.
+function ledgerEvent(event, canonical, sig, verified, forkOffset) {
+  if (!auditActive) return;
+  var row = {
+    ts: Date.now() / 1000,
+    host: canonical.hostname, user: canonical.username,
+    session: canonical.session, event: event,
+    sigver: canonical.sigver == null ? null : canonical.sigver,
+    kind: canonical.kind, size: canonical.size, sha256: canonical.sha256,
+    offset: canonical.offset == null ? 0 : canonical.offset,
+    startdate: canonical.startdate == null ? null : canonical.startdate,
+    finished: canonical.finished === true,
+    prev: canonical.prev == null ? null : canonical.prev,
+    sig: sig == null ? null : sig,
+    verified: verified == null ? null : verified
+  };
+  if (forkOffset != null) row.fork_offset = forkOffset;
+  ledgerWriteRow(canonical.hostname, row);
+  runAlert(event, canonical);
+}
+
+function rebuildChainHeads() {
+  if (!auditActive) return;
+  var hosts;
+  try {
+    hosts = fs.readdirSync(auditLedgerDir, {withFileTypes: true});
+  } catch (error) {
+    console.error('cannot scan audit_ledger_dir ' + auditLedgerDir + ': '
+      + error.message);
+    return;
+  }
+  var sessions = 0;
+  for (var i = 0; i < hosts.length; i++) {
+    if (!hosts[i].isDirectory()) continue;
+    var file = path.join(auditLedgerDir, hosts[i].name, 'ledger.jsonl');
+    var lines;
+    try {
+      lines = fs.readFileSync(file, 'utf8').split('\n');
+    } catch (error) {
+      continue; // no ledger for this host
+    }
+    for (var j = 0; j < lines.length; j++) {
+      if (lines[j] === '') continue;
+      var row;
+      try {
+        row = JSON.parse(lines[j]);
+      } catch (error) {
+        continue;
+      }
+      if (LEDGER_EVENTS.indexOf(row.event) === -1) continue;
+      if (row.event === 'chain_mismatch') continue;
+      setHead(row.host, row.user, row.session, canonicalFromRow(row));
+      sessions++;
+    }
+  }
+  if (sessions > 0) {
+    console.log('audit: rebuilt ' + chainHeads.size + ' chain head(s) from '
+      + 'ledgers');
+  }
+}
+rebuildChainHeads();
+if (auditActive) {
+  console.log('audit: signatures ' + (auditRequireSig ? 'required' : 'optional')
+    + ', pubkeys in ' + auditPubkeyDir + ', ledgers in ' + auditLedgerDir
+    + ', alert command ' + (alertCommand !== '' ? 'on' : 'off'));
+}
 
 var HOSTNAME_RE = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
 var USERNAME_RE = /^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$/;
@@ -188,7 +420,7 @@ function validate(message) {
   if (message.offset != null
       && (!Number.isInteger(message.offset)
         || message.offset < 0
-        || message.offset > message.size)) {
+        || (!auditActive && message.offset > message.size))) {
     return 'bad offset';
   }
   if (message.hostkey != null
@@ -371,6 +603,12 @@ function handleAnnounce(conn, message) {
       retryable: false});
     return;
   }
+  var sigResult = auditActive ? checkSignature(message) : null;
+  if (sigResult && typeof sigResult == 'string') {
+    send(conn, {type: 'error', id: message.id, message: sigResult,
+      retryable: false});
+    return;
+  }
 
   var stream = {
     meta: {
@@ -393,7 +631,15 @@ function handleAnnounce(conn, message) {
     received: 0,
     hash: crypto.createHash('sha256'),
     fd: null,
-    tmpPath: null
+    tmpPath: null,
+    canonical: auditActive ? canonicalFromAnnounce(message) : null,
+    sigClaimed: message.sig == null ? null : message.sig,
+    verified: sigResult ? sigResult.verified : null,
+    signedFlow: auditActive
+      && (message.sigver != null || message.prev != null || message.sig != null),
+    storedAtAnnounce: null,
+    replaced: false,
+    mismatch: false
   };
   var paths;
   try {
@@ -413,6 +659,24 @@ function handleAnnounce(conn, message) {
   var found = findStored(stream.meta);
   if (found) {
     stream.storedSize = found.stored.size;
+    if (stream.signedFlow) {
+      stream.storedAtAnnounce = found.stored.size;
+      var head = headFor(message.hostname, message.username, message.session);
+      stream.mismatch = (message.prev == null ? null : message.prev)
+        !== (head ? head.digest : null);
+    }
+    // Truncation: the announced size is smaller than the pointer, so the
+    // sender's file shrank. Record it, report our real state and let the
+    // uploader re-send in full; the fork is recorded when that lands.
+    if (auditActive && stream.offset > 0 && stream.meta.size < stream.offset) {
+      ledgerEvent('shrink', stream.canonical, stream.sigClaimed, stream.verified);
+      send(conn, {type: 'state', id: message.id, exists: true,
+        size: found.stored.size, sha256: found.stored.sha256,
+        finished: found.finished, chain: chainField(message, message.prev)});
+      debugLog('state for ' + message.hostname + '/' + message.username + '/'
+        + message.session + ': shrink');
+      return;
+    }
     // The announce carries the size and hash the uploader wants to send, so a
     // full match is confirmed in this single reply and no data is transferred.
     var same = found.stored.size === stream.meta.size
@@ -422,13 +686,14 @@ function handleAnnounce(conn, message) {
       conn.streams.delete(message.id);
       send(conn, {type: 'state', id: message.id, exists: true,
         size: found.stored.size, sha256: found.stored.sha256,
-        finished: found.finished, synced: true});
+        finished: found.finished, synced: true,
+        chain: chainField(message, message.prev)});
       debugLog('state for ' + message.hostname + '/' + message.username + '/'
         + message.session + ': in sync');
       return;
     }
     // The uploader announced a file pointer (offset): the bytes it believes we
-    // already hold. When our stored size equals it, the uploader sends only the
+    // already have. When our stored size equals it, the uploader sends only the
     // tail and we append it to the stored prefix. Append is the default and
     // needs no confirmation: in non-verbose mode we stay silent and only react
     // on end. A stored size that differs from the pointer is the go-wrong
@@ -447,7 +712,7 @@ function handleAnnounce(conn, message) {
     }
     send(conn, {type: 'state', id: message.id, exists: true,
       size: found.stored.size, sha256: found.stored.sha256,
-      finished: found.finished});
+      finished: found.finished, chain: chainField(message, message.prev)});
     var label = append
       ? 'append at ' + found.stored.size + ' bytes'
       : 'exists (' + found.stored.size + ' bytes'
@@ -455,7 +720,13 @@ function handleAnnounce(conn, message) {
     debugLog('state for ' + message.hostname + '/' + message.username + '/'
       + message.session + ': ' + label);
   } else {
-    send(conn, {type: 'state', id: message.id, exists: false});
+    if (stream.signedFlow) {
+      var firstHead = headFor(message.hostname, message.username, message.session);
+      stream.mismatch = (message.prev == null ? null : message.prev)
+        !== (firstHead ? firstHead.digest : null);
+    }
+    send(conn, {type: 'state', id: message.id, exists: false,
+      chain: chainField(message, message.prev)});
     debugLog('state for ' + message.hostname + '/' + message.username + '/'
       + message.session + ': empty');
   }
@@ -514,7 +785,9 @@ function handleEnd(conn, stream) {
       || (!append && stream.received < stream.meta.size)) {
     send(conn, {type: 'state', id: stream.meta.id, exists: true,
       size: stream.storedSize, sha256: stream.meta.sha256,
-      finished: stream.meta.finished});
+      finished: stream.meta.finished,
+      chain: chainField(stream.canonical || stream.meta,
+        stream.canonical ? stream.canonical.prev : null)});
     resetForReplace(stream);
     debugLog('report size for ' + stream.meta.hostname + '/'
       + stream.meta.username + '/' + stream.meta.session + ': '
@@ -565,10 +838,54 @@ function handleEnd(conn, stream) {
     fail(conn, stream, 'cannot store file: ' + error.message);
     return;
   }
+  auditCompletion(stream);
   conn.streams.delete(stream.meta.id);
   send(conn, {type: 'ok', id: stream.meta.id});
   debugLog('stored ' + stream.meta.hostname + '/' + stream.meta.username
     + '/' + stream.meta.session + ' (' + stream.meta.size + ' bytes)');
+}
+
+// The transition this accepted node represents: append continues the chain,
+// the first node has no predecessor, a full upload that replaces a stored
+// copy or does not extend the chain is a fork, and a final copy that extends
+// the chain exactly is a finished node. Only signed flows are recorded.
+function auditCompletion(stream) {
+  if (!auditActive || !stream.signedFlow) return;
+  var prev = stream.canonical.prev == null ? null : stream.canonical.prev;
+  var head = headFor(stream.meta.hostname, stream.meta.username,
+    stream.meta.session);
+  if (stream.mismatch) {
+    ledgerEvent('chain_mismatch', stream.canonical, stream.sigClaimed,
+      stream.verified);
+  }
+  var event;
+  var forkOffset = null;
+  if (stream.meta.finished === true) {
+    if (!head && prev === null) event = 'accepted';
+    else if (head && prev === head.digest) event = 'finished';
+    else { event = 'fork'; forkOffset = head ? head.size : null; }
+  } else if (stream.storedAtAnnounce == null && prev === null) {
+    // the first node of a chain: the full upload the exists:false state
+    // triggered is normal, not a fork
+    event = 'accepted';
+  } else if (stream.replaced) {
+    // the go-wrong/replace path: content that is not the extension implied
+    // by prev
+    event = 'fork';
+    forkOffset = stream.storedAtAnnounce != null
+      ? stream.storedAtAnnounce : (head ? head.size : null);
+  } else if (stream.mode === 'append') {
+    event = 'append';
+  } else if (head && prev === head.digest && !stream.mismatch) {
+    event = 'append';
+  } else {
+    event = 'fork';
+    forkOffset = head ? head.size : null;
+  }
+  ledgerEvent(event, stream.canonical, stream.sigClaimed, stream.verified,
+    forkOffset);
+  setHead(stream.meta.hostname, stream.meta.username, stream.meta.session,
+    stream.canonical);
 }
 
 function handleSynced(conn, stream) {
@@ -602,6 +919,7 @@ function resetForReplace(stream) {
   stream.received = 0;
   stream.hash = crypto.createHash('sha256');
   stream.phase = 'data';
+  stream.replaced = true;
 }
 
 function handleCorrupt(conn, stream) {
@@ -610,6 +928,10 @@ function handleCorrupt(conn, stream) {
   } catch (error) {
     fail(conn, stream, 'cannot mark corrupt: ' + error.message);
     return;
+  }
+  if (stream.signedFlow) {
+    ledgerEvent('corrupt', stream.canonical, stream.sigClaimed,
+      stream.verified);
   }
   resetForReplace(stream);
 }
@@ -690,6 +1012,16 @@ function archiveDeletedCopy(stored, paths) {
     time: Date.now() / 1000
   });
   if (archive.metaFile !== paths.metaFile) clearMetaAt(paths);
+  if (auditActive) {
+    var head = headFor(meta.hostname, meta.username, meta.session);
+    ledgerEvent('deleted', {
+      sigver: null, hostname: meta.hostname, username: meta.username,
+      session: meta.session, kind: meta.kind, size: final.size,
+      sha256: final.sha256, offset: 0, startdate: meta.startdate,
+      finished: true, prev: head ? head.digest : null
+    }, null, null);
+    chainHeads.delete(meta.hostname + '/' + meta.username + '/' + meta.session);
+  }
   return true;
 }
 
