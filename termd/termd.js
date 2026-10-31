@@ -167,6 +167,85 @@ function realShell() {
 
 // ---------------------------------------------------------------- session daemon
 
+// write buffer: every record goes into a bounded in-RAM queue of unconfirmed
+// records and leaves it only after its append to the log file succeeded; a
+// failed append keeps the record and is retried on the next event or on a
+// timer, the queue preserves per-session order and flushing is always append
+// - the buffer never rewrites history. On overflow the oldest records are
+// kept, newer ones are counted as dropped, and when the path recovers an
+// explicit gap record (c:6) reports them instead of losing data silently.
+// RAM-only losses stay explicit: a killed or crashed daemon loses its
+// unconfirmed queue; what is on disk survives.
+function createWriteBuffer(logfile, opts) {
+  opts = opts || {};
+  var maxRecords = opts.maxRecords || 100000;
+  var maxBytes = opts.maxBytes || 50 * 1048576;
+  var retryMs = opts.retryMs || 5000;
+  var pendingRecords = [];
+  var pendingBytes = 0;
+  var pendingDropped = 0;
+  var pendingGap = false;
+  var retryTimer = null;
+
+  function bufferEnqueue(text) {
+    if (pendingGap) {
+      var gap = JSON.stringify({ t: now(), c: 6, d: JSON.stringify(
+        { dropped: pendingDropped, note: 'buffered gap' }) }) + '\n';
+      pendingRecords.push(gap);
+      pendingBytes += Buffer.byteLength(gap);
+      pendingGap = false;
+      pendingDropped = 0;
+    }
+    if (pendingRecords.length >= maxRecords
+        || pendingBytes + text.length > maxBytes) {
+      pendingDropped++;
+      pendingGap = true;
+      return false;
+    }
+    pendingRecords.push(text);
+    pendingBytes += text.length;
+    return true;
+  }
+
+  function bufferFlush() {
+    while (pendingRecords.length > 0) {
+      try {
+        fs.appendFileSync(logfile, pendingRecords[0]);
+      } catch (e) {
+        if (pendingRecords.length === 1) {
+          console.log('termd: log append failed: ' + e.message + ', buffering');
+        }
+        bufferRetry();
+        return false;
+      }
+      pendingBytes -= Buffer.byteLength(pendingRecords.shift());
+    }
+    if (retryTimer) {
+      console.log('termd: log append recovered, buffer flushed');
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    return true;
+  }
+
+  function bufferRetry() {
+    if (retryTimer) return;
+    retryTimer = setTimeout(function () {
+      retryTimer = null;
+      if (pendingRecords.length > 0) bufferFlush();
+    }, retryMs);
+    if (retryTimer.unref) retryTimer.unref();
+  }
+
+  function appendLog(log) {
+    var text = JSON.stringify(log) + '\n';
+    bufferEnqueue(text);
+    bufferFlush();
+  }
+
+  return { appendLog: appendLog, pending: function () { return pendingRecords.length; } };
+}
+
 function runSession(cols, rows) {
   var pty = require('node-pty');
   var WebSocket = require('ws');
@@ -212,6 +291,10 @@ function runSession(cols, rows) {
   // long as each user has a private group (the common default); a shared
   // primary group would give its members rw on the recording
   fs.writeFileSync(logfile, '', { mode: 0o660, flag: 'a' });
+
+  var logBuffer = createWriteBuffer(logfile);
+  function appendLog(log) { logBuffer.appendLog(log); }
+
   var header = {
     username: os.userInfo().username, sessioncookie: process.env.TERMD_COOKIE || id,
     cols: cols, rows: rows, starttime: now(), shell: shell, termd: sockPath(id) };
@@ -220,10 +303,6 @@ function runSession(cols, rows) {
   if (process.env.SHAREID) header.shareid = process.env.SHAREID;
   if (process.env.SHAREURL) header.shareurl = process.env.SHAREURL;
   appendLog({ t: now(), d: JSON.stringify(header), c: 4 });
-
-  function appendLog(log) {
-    try { fs.appendFileSync(logfile, JSON.stringify(log) + '\n'); } catch (e) {}
-  }
 
   function serializeSession() {
     var { isCursorHidden } = term._core._inputHandler._coreService;
@@ -877,4 +956,6 @@ function main() {
   }
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = { createWriteBuffer: createWriteBuffer };
