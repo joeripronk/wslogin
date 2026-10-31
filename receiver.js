@@ -5,6 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
@@ -241,10 +242,15 @@ function flushLedger(hostname) {
       fs.mkdirSync(path.join(auditLedgerDir, hostname), {recursive: true});
       fs.appendFileSync(ledgerFile(hostname), lines);
     }
+    var written = queue.slice();
     ledgerQueues.delete(hostname);
     ledgerRetries.delete(hostname);
     var timer = ledgerTimers.get(hostname);
     if (timer) { clearTimeout(timer); ledgerTimers.delete(hostname); }
+    if (written.length > 0 && auditApi) {
+      ledgerIndex.set(hostname, (ledgerIndex.get(hostname) || [])
+        .concat(written));
+    }
   } catch (error) {
     console.error('cannot write ' + ledgerFile(hostname) + ': ' + error.message);
     var wait = Math.min(LEDGER_RETRY_MAX_MS,
@@ -328,6 +334,493 @@ if (auditActive) {
   console.log('audit: signatures ' + (auditRequireSig ? 'required' : 'optional')
     + ', pubkeys in ' + auditPubkeyDir + ', ledgers in ' + auditLedgerDir
     + ', alert command ' + (alertCommand !== '' ? 'on' : 'off'));
+}
+
+// Accounting: derived from the ledgers plus the per-file metadata the receiver
+// already keeps, with an in-memory index rebuilt at startup. Auth reuses the
+// playback auth (login cookie + sso, pam); no per-user restriction by default
+// (same model as playback). List endpoints paginate (default page size 100).
+var auditApi = configBool('audit_api', false);
+var API_PAGE_SIZE = 100;
+var API_MAX_PAGE = 1000;
+var NODE_EVENTS = ['accepted', 'append', 'fork', 'finished'];
+var ledgerIndex = new Map(); // hostname -> rows in file order
+var accountingPlayback = null;
+
+function buildLedgerIndex() {
+  ledgerIndex.clear();
+  var hosts;
+  try {
+    hosts = fs.readdirSync(auditLedgerDir, {withFileTypes: true});
+  } catch (error) {
+    return;
+  }
+  for (var i = 0; i < hosts.length; i++) {
+    if (!hosts[i].isDirectory()) continue;
+    var lines;
+    try {
+      lines = fs.readFileSync(
+        path.join(auditLedgerDir, hosts[i].name, 'ledger.jsonl'), 'utf8')
+        .split('\n');
+    } catch (error) {
+      continue; // no ledger for this host
+    }
+    var rows = [];
+    for (var j = 0; j < lines.length; j++) {
+      if (lines[j] === '') continue;
+      try {
+        rows.push(JSON.parse(lines[j]));
+      } catch (error) {}
+    }
+    if (rows.length > 0) ledgerIndex.set(hosts[i].name, rows);
+  }
+}
+
+var groupCacheAudit = {time: 0, lines: []};
+function userInGroupAudit(username, group) {
+  var nowms = Date.now();
+  if (nowms - groupCacheAudit.time > 10000) {
+    try {
+      groupCacheAudit.lines = fs.readFileSync('/etc/group', 'utf8').split('\n');
+      groupCacheAudit.time = nowms;
+    } catch (error) {
+      console.error('cannot read /etc/group: ' + error.message);
+      return false;
+    }
+  }
+  var gid = null;
+  for (var i = 0; i < groupCacheAudit.lines.length; i++) {
+    var fields = groupCacheAudit.lines[i].split(':');
+    if (fields[0] == group) {
+      gid = parseInt(fields[2], 10);
+      if (fields[3].split(',').includes(username)) return true;
+    }
+  }
+  if (gid == null || !Number.isFinite(gid)) return false;
+  try {
+    var users = fs.readFileSync('/etc/passwd', 'utf8').split('\n');
+    for (var j = 0; j < users.length; j++) {
+      var pw = users[j].split(':');
+      if (pw[0] == username && parseInt(pw[3], 10) == gid) return true;
+    }
+  } catch (error) {
+    console.error('cannot read /etc/passwd: ' + error.message);
+  }
+  return false;
+}
+
+// Mirrors the playback server's sso checks: cookie domain, sso group, root,
+// and pam verification of the password stored in the auth server session.
+function ssoUserAudit(request, callback) {
+  if (!accountingSsoAuth) {
+    callback(false);
+    return;
+  }
+  var cookies = parseCookieHeaderAudit(request.headers.cookie);
+  var value = cookies[accountingSsoAuth.cookieName];
+  if (!value) {
+    callback(false);
+    return;
+  }
+  var cred = accountingSsoAuth.credentialsOf(value);
+  if (!cred || !cred.user) {
+    callback(false);
+    return;
+  }
+  if (cred.user == 'root') {
+    callback(false);
+    return;
+  }
+  if (accountingSsoAuth.domain
+      && !accountingSsoAuth.inDomain(request.headers.host || '')) {
+    callback(false);
+    return;
+  }
+  if (accountingSsoAuth.ssoGroup
+      && !userInGroupAudit(cred.user, accountingSsoAuth.ssoGroup)) {
+    callback(false);
+    return;
+  }
+  if (!accountingSsoAuth.verifyPassword) {
+    callback(cred.user);
+    return;
+  }
+  if (!cred.password) {
+    callback(false);
+    return;
+  }
+  accountingPam.authenticate(cred.user, cred.password, function(error) {
+    if (error) {
+      console.log('pam verification failed for sso user ' + cred.user
+        + ': ' + error);
+      callback(false);
+      return;
+    }
+    callback(cred.user);
+  }, {serviceName: accountingSsoAuth.pamService});
+}
+
+if (auditApi) {
+  var accountingPam = require('authenticate-pam');
+  var accountingAuth = require('./auth');
+  var parseCookieHeaderAudit = accountingAuth.parseCookieHeader;
+  var accountingSsoAuth = accountingAuth.createSsoAuth();
+  accountingPlayback = require('./playback').createPlayback(config, {
+    baseDir: __dirname,
+    hostname: os.hostname(),
+    sso: {user: ssoUserAudit},
+    authenticate: function(username, password, callback) {
+      accountingPam.authenticate(username, password, function(error) {
+        callback(error);
+      }, {serviceName: config.playback_auth_service || 'sshd'});
+    }
+  });
+  buildLedgerIndex();
+}
+
+function paginated(query, items) {
+  var offset = Math.max(0, parseInt(query.get('offset'), 10) || 0);
+  var limit = parseInt(query.get('limit'), 10) || API_PAGE_SIZE;
+  limit = Math.max(1, Math.min(API_MAX_PAGE, limit));
+  var page = items.slice(offset, offset + limit);
+  return {total: items.length, offset: offset, limit: limit, items: page};
+}
+
+// Chain order: node events walked from the root (prev null) through their
+// children, audit events interleaved by time. Nodes unreachable from the root
+// (lost rows) come last, in time order.
+function canonicalChain(rows) {
+  var nodes = rows.filter(function(r) {
+    return NODE_EVENTS.indexOf(r.event) !== -1;
+  });
+  var events = rows.filter(function(r) {
+    return NODE_EVENTS.indexOf(r.event) === -1;
+  });
+  var children = new Map();
+  nodes.forEach(function(r) {
+    var key = r.prev == null ? '' : r.prev;
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(r);
+  });
+  var ordered = [];
+  var used = new Set();
+  var queue = (children.get('') || []).slice();
+  while (queue.length > 0) {
+    var node = queue.shift();
+    if (used.has(node)) continue;
+    used.add(node);
+    ordered.push(node);
+    var kids = children.get(audit.nodeDigest(canonicalFromRow(node))) || [];
+    queue.push.apply(queue, kids);
+  }
+  var leftovers = nodes.filter(function(r) {
+    return !used.has(r);
+  }).sort(function(a, b) {
+    return a.ts - b.ts;
+  });
+  ordered = ordered.concat(leftovers);
+  events.sort(function(a, b) {
+    return a.ts - b.ts;
+  });
+  var merged = [];
+  var i = 0;
+  var j = 0;
+  while (i < ordered.length || j < events.length) {
+    if (j >= events.length
+        || (i < ordered.length && ordered[i].ts <= events[j].ts)) {
+      merged.push(ordered[i++]);
+    } else {
+      merged.push(events[j++]);
+    }
+  }
+  return merged;
+}
+
+// The last record of a stored file, for end times (the tailer's endtime when
+// finished, the last record time otherwise). Reads only the file tail.
+function lastRecordOf(host, user, session, finished, startdate) {
+  var meta = {hostname: host, username: user, session: session, kind: 'log',
+    startdate: startdate, finished: finished === true};
+  var file;
+  try {
+    file = targetPaths(meta).file;
+  } catch (error) {
+    return null;
+  }
+  if (!fs.existsSync(file)) {
+    var other;
+    try {
+      other = finished ? activePaths(meta) : archivePaths(meta);
+    } catch (error) {
+      return null;
+    }
+    file = other.file;
+    if (!fs.existsSync(file)) return null;
+  }
+  try {
+    var fd = fs.openSync(file, 'r');
+    try {
+      var size = fs.fstatSync(fd).size;
+      var start = Math.max(0, size - 8192);
+      var buffer = Buffer.alloc(size - start);
+      fs.readSync(fd, buffer, 0, buffer.length, start);
+      var lines = buffer.toString('utf8').split('\n');
+      for (var i = lines.length - 1; i >= 0; i--) {
+        if (lines[i] === '') continue;
+        if (start > 0 && i === 0) continue; // partial first line
+        try {
+          return JSON.parse(lines[i]);
+        } catch (error) {
+          return null;
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (error) {
+    return null;
+  }
+  return null;
+}
+
+function tailerEndtime(record) {
+  if (!record || record.c !== 5) return null;
+  try {
+    var d = JSON.parse(record.d);
+    return d.endtime == null ? null : d.endtime;
+  } catch (error) {
+    return null;
+  }
+}
+
+function sessionSummary(host, user, session, rows) {
+  var chain = canonicalChain(rows);
+  var nodes = chain.filter(function(r) {
+    return NODE_EVENTS.indexOf(r.event) !== -1;
+  });
+  if (nodes.length === 0) return null;
+  var first = nodes[0];
+  var last = nodes[nodes.length - 1];
+  var status = 'clean';
+  var lastEvent = chain[chain.length - 1].event;
+  var hasFork = chain.some(function(r) { return r.event === 'fork'; });
+  var hasRewrite = chain.some(function(r) {
+    return ['shrink', 'corrupt', 'chain_mismatch'].indexOf(r.event) !== -1;
+  });
+  if (lastEvent === 'deleted') status = 'tombstone';
+  else if (hasFork) status = 'forked';
+  else if (hasRewrite) status = 'rewritten';
+  var verified = null;
+  if (nodes.every(function(r) { return r.verified === true; })) verified = true;
+  else if (nodes.some(function(r) { return r.verified === false; })) verified = false;
+  var finished = last.finished === true;
+  var end = null;
+  var endRecord = finished
+    ? tailerEndtime(lastRecordOf(host, user, session, true, first.startdate))
+    : null;
+  if (endRecord != null) end = endRecord;
+  var duration = null;
+  if (first.startdate != null) {
+    var endish = end;
+    if (endish == null) {
+      var record = lastRecordOf(host, user, session, finished, first.startdate);
+      if (record && Number.isFinite(record.t)) endish = record.t;
+    }
+    if (endish != null) duration = endish - first.startdate;
+  }
+  return {
+    hostname: host, username: user, session: session,
+    start: first.startdate == null ? null : first.startdate,
+    end: end, duration_seconds: duration,
+    snapshots: nodes.length,
+    final_sha256: last.sha256 == null ? null : last.sha256,
+    status: status,
+    verified: verified,
+    finished: finished
+  };
+}
+
+function allSessions() {
+  var groups = new Map(); // host/user/session -> rows
+  ledgerIndex.forEach(function(rows, host) {
+    rows.forEach(function(row) {
+      var key = [row.host, row.user, row.session].join('/');
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    });
+  });
+  var summaries = [];
+  groups.forEach(function(rows) {
+    var row = rows[0];
+    var summary = sessionSummary(row.host, row.user, row.session, rows);
+    if (summary) summaries.push(summary);
+  });
+  summaries.sort(function(a, b) {
+    return a.hostname.localeCompare(b.hostname)
+      || a.username.localeCompare(b.username)
+      || a.session.localeCompare(b.session);
+  });
+  return summaries;
+}
+
+function accountingSessions(query) {
+  var hostname = query.get('hostname');
+  var username = query.get('username');
+  var status = query.get('status');
+  var from = query.get('from') != null ? Number(query.get('from')) : null;
+  var to = query.get('to') != null ? Number(query.get('to')) : null;
+  var items = allSessions().filter(function(s) {
+    if (hostname && s.hostname !== hostname) return false;
+    if (username && s.username !== username) return false;
+    if (status && s.status !== status) return false;
+    if ((from != null || to != null) && s.start != null) {
+      if (from != null && s.start < from) return false;
+      if (to != null && s.start > to) return false;
+    }
+    return true;
+  });
+  return paginated(query, items);
+}
+
+function accountingUsage(query) {
+  var groupBy = query.get('group_by') === 'user' ? 'user' : 'host';
+  var from = query.get('from') != null ? Number(query.get('from')) : null;
+  var to = query.get('to') != null ? Number(query.get('to')) : null;
+  var groups = new Map(); // key -> {sessions, minutes}
+  allSessions().forEach(function(s) {
+    if (from != null && s.start != null && s.start < from) return;
+    if (to != null && s.start != null && s.start > to) return;
+    var key = groupBy === 'user' ? s.username : s.hostname;
+    if (!groups.has(key)) groups.set(key, {group: key, sessions: 0, total_minutes: 0});
+    var g = groups.get(key);
+    g.sessions++;
+    if (s.duration_seconds != null) g.total_minutes += s.duration_seconds / 60;
+  });
+  var items = Array.from(groups.values()).sort(function(a, b) {
+    return a.group.localeCompare(b.group);
+  });
+  items.forEach(function(g) {
+    g.total_minutes = Math.round(g.total_minutes * 100) / 100;
+  });
+  return paginated(query, items);
+}
+
+function accountingLedger(query) {
+  var hostname = query.get('hostname');
+  var session = query.get('session');
+  var username = query.get('username');
+  if (!hostname || !session) {
+    return {error: 'hostname and session are required'};
+  }
+  var rows = ledgerIndex.get(hostname) || [];
+  var mine = rows.filter(function(row) {
+    return row.session === session && (!username || row.user === username);
+  });
+  return paginated(query, canonicalChain(mine));
+}
+
+var EXPORT_FIELDS = ['ts', 'host', 'user', 'session', 'event', 'sigver', 'kind',
+  'size', 'sha256', 'offset', 'startdate', 'finished', 'prev', 'sig', 'verified',
+  'fork_offset'];
+
+function accountingExport(query) {
+  var format = query.get('format') === 'csv' ? 'csv' : 'jsonl';
+  var hosts = Array.from(ledgerIndex.keys()).sort();
+  var rows = [];
+  hosts.forEach(function(host) {
+    ledgerIndex.get(host).slice()
+      .sort(function(a, b) { return a.ts - b.ts; })
+      .forEach(function(row) { rows.push(row); });
+  });
+  if (format === 'csv') {
+    var lines = [EXPORT_FIELDS.join(',')];
+    rows.forEach(function(row) {
+      lines.push(EXPORT_FIELDS.map(function(field) {
+        var value = row[field];
+        if (value == null) return '';
+        value = String(value);
+        if (/[",\n]/.test(value)) {
+          return '"' + value.replace(/"/g, '""') + '"';
+        }
+        return value;
+      }).join(','));
+    });
+    return {contentType: 'text/csv; charset=utf-8', body: lines.join('\n') + '\n'};
+  }
+  var out = '';
+  rows.forEach(function(row) {
+    out += JSON.stringify(row) + '\n';
+  });
+  return {contentType: 'application/x-ndjson; charset=utf-8', body: out};
+}
+
+function accountingSend(response, status, contentType, body) {
+  response.statusCode = status;
+  response.setHeader('Content-Type', contentType);
+  response.setHeader('Cache-Control', 'no-store');
+  response.end(body);
+}
+
+var ACCOUNTING_ROUTES = {
+  '/api/accounting/sessions': accountingSessions,
+  '/api/accounting/usage': accountingUsage,
+  '/api/accounting/ledger': accountingLedger,
+  '/api/accounting/export': accountingExport
+};
+
+function accounting(request, response) {
+  var url;
+  try {
+    url = new URL(request.url, 'http://localhost');
+  } catch (error) {
+    accountingSend(response, 400, 'application/json; charset=utf-8',
+      JSON.stringify({error: 'bad request'}));
+    return;
+  }
+  var route = ACCOUNTING_ROUTES[url.pathname];
+  if (!route || String(request.method) !== 'GET') {
+    accountingSend(response, 404, 'application/json; charset=utf-8',
+      JSON.stringify({error: 'not found'}));
+    return;
+  }
+  if (!accountingPlayback) {
+    accountingSend(response, 404, 'application/json; charset=utf-8',
+      JSON.stringify({error: 'audit_api is not enabled'}));
+    return;
+  }
+  accountingPlayback.checkAuth(request).then(function(result) {
+    if (result !== true && result) {
+      response.setHeader('Set-Cookie', result); // sso login issued a session
+    }
+    if (result !== true && !result) {
+      accountingSend(response, 401, 'application/json; charset=utf-8',
+        JSON.stringify({error: 'login required'}));
+      return;
+    }
+    var value;
+    try {
+      value = route(url.searchParams);
+    } catch (error) {
+      accountingSend(response, 500, 'application/json; charset=utf-8',
+        JSON.stringify({error: 'internal server error'}));
+      return;
+    }
+    if (value && value.contentType != null) {
+      accountingSend(response, 200, value.contentType, value.body);
+      return;
+    }
+    if (value && value.error) {
+      accountingSend(response, 400, 'application/json; charset=utf-8',
+        JSON.stringify({error: value.error}));
+      return;
+    }
+    accountingSend(response, 200, 'application/json; charset=utf-8',
+      JSON.stringify(value));
+  }).catch(function(error) {
+    console.error('accounting request failed: ' + error.message);
+    accountingSend(response, 500, 'application/json; charset=utf-8',
+      JSON.stringify({error: 'internal server error'}));
+  });
 }
 
 var HOSTNAME_RE = /^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
@@ -1196,10 +1689,16 @@ function handleConnection(ws, request) {
   });
 }
 
-var httpServer = http.createServer(function(request, response) {
+function requestHandler(request, response) {
+  if (auditApi && String(request.url).indexOf('/api/accounting/') === 0) {
+    accounting(request, response);
+    return;
+  }
   response.statusCode = 404;
   response.end('');
-});
+}
+
+var httpServer = http.createServer(requestHandler);
 
 var httpsServer = null;
 var sslOptions = null;
@@ -1210,10 +1709,7 @@ try {
   process.exit(1);
 }
 if (sslOptions) {
-  httpsServer = https.createServer(sslOptions, function(request, response) {
-    response.statusCode = 404;
-    response.end('');
-  });
+  httpsServer = https.createServer(sslOptions, requestHandler);
   console.log('https enabled using ' + sslOptions.certFile
     + (sslOptions.selfSigned ? ' (self-signed)' : ''));
 }

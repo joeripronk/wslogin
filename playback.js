@@ -1659,6 +1659,7 @@ function titleDescription(titles, lastTitle) {
     idleMovieAutoSkipSeconds: idleMovieAutoSkipSeconds,
     idleShowVideoSeconds: idleShowVideoSeconds,
     handle: handle,
+    checkAuth: checkAuth,
     serveStatic: function(response, relative) {
       serveStatic(response, wwwDir, relative);
     },
