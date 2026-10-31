@@ -55,18 +55,32 @@ function keyId(publicKey) {
 
 function normalizePublicKey(publicKey) {
   if (publicKey instanceof crypto.KeyObject) return publicKey;
-  if (Buffer.isBuffer(publicKey)) {
-    return crypto.createPublicKey({ key: publicKey, format: 'der', type: 'spki' });
+  // try the public readings first (DER spki, then PEM), then the private
+  // ones: keyId derives the id from the public part of a private key too
+  var parsers = [
+    function (k) { return crypto.createPublicKey({ key: k, format: 'der', type: 'spki' }); },
+    function (k) { return crypto.createPublicKey({ key: k, format: 'pem' }); },
+    function (k) { return crypto.createPrivateKey({ key: k, format: 'der', type: 'pkcs8' }); },
+    function (k) { return crypto.createPrivateKey({ key: k, format: 'pem' }); }
+  ];
+  var lastError = null;
+  for (var i = 0; i < parsers.length; i++) {
+    try { return parsers[i](publicKey); } catch (error) { lastError = error; }
   }
-  return crypto.createPublicKey(publicKey);
+  throw lastError;
 }
 
 function normalizePrivateKey(privateKey) {
   if (privateKey instanceof crypto.KeyObject) return privateKey;
-  if (Buffer.isBuffer(privateKey)) {
-    return crypto.createPrivateKey({ key: privateKey, format: 'pem', type: 'pkcs8' });
+  var parsers = [
+    function (k) { return crypto.createPrivateKey({ key: k, format: 'pem' }); },
+    function (k) { return crypto.createPrivateKey({ key: k, format: 'der', type: 'pkcs8' }); }
+  ];
+  var lastError = null;
+  for (var i = 0; i < parsers.length; i++) {
+    try { return parsers[i](privateKey); } catch (error) { lastError = error; }
   }
-  return crypto.createPrivateKey(privateKey);
+  throw lastError;
 }
 
 function sign(privateKey, fields, key) {

@@ -7,6 +7,7 @@ const os = require('os');
 const crypto = require('crypto');
 const { WebSocket } = require('ws');
 const { match: matchTemplate } = require('./template');
+const audit = require('./audit');
 
 const MAX_ATTEMPTS = 5;
 const UPLOAD_TIMEOUT_MS = 300000;
@@ -107,13 +108,23 @@ async function readStartDate(file) {
  * maxConnections, so uploads are spread out.
  */
 function createTransport(target, ca, identity, maxConnections, highWaterMark,
-  onReconnect, onDisconnect, verbose) {
+  onReconnect, onDisconnect, verbose, signer) {
   var lowWaterMark = Math.max(1, Math.floor(highWaterMark / 4));
   var connections = [];
   var pending = [];
   var connecting = 0;
   var nextStreamId = 1;
   var closed = false;
+
+  function chainKey(job) {
+    return job.kind + ':' + job.username + ':' + job.sessioncookie;
+  }
+
+  function acceptChain(stream, chain) {
+    if (!signer || !stream.sentAnnounce) return;
+    signer.chainHeads.set(chainKey(stream.job),
+      chain || audit.nodeDigest(stream.sentAnnounce));
+  }
 
   function sendMessage(conn, message) {
     return new Promise(function(resolve, reject) {
@@ -213,11 +224,16 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
   // arriving from the announce or from end.
   function handleState(conn, stream, message) {
     if (stream.settled || stream.phase == 'reset') return;
+    if (signer && message.chain) {
+      // the server's chain wins: adopt its head for subsequent signatures
+      signer.chainHeads.set(chainKey(stream.job), message.chain);
+    }
     if (message.synced === true) {
       conn.streams.delete(stream.id);
       stream.settled = true;
       stream.phase = 'synced';
       clearStreamTimer(stream);
+      acceptChain(stream, message.chain);
       stream.resolve();
       schedulePending();
       return;
@@ -268,6 +284,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     stream.settled = true;
     clearStreamTimer(stream);
     if (message.type == 'ok') {
+      acceptChain(stream);
       stream.resolve();
     } else {
       stream.reject(makeError(message));
@@ -428,8 +445,9 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
   async function attach(conn, stream) {
     conn.streams.set(stream.id, stream);
     armStreamTimer(conn, stream);
+    stream.sentAnnounce = stream.announce();
     try {
-      await sendMessage(conn, stream.announce());
+      await sendMessage(conn, stream.sentAnnounce);
     } catch (error) {
       failStream(conn, stream, error);
       return;
@@ -584,7 +602,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
         phase: 'announce',
         reader: null,
         announce: function() {
-          return {
+          var message = {
             type: 'upload',
             id: this.id,
             hostname: identity.hostname,
@@ -598,6 +616,12 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
             startdate: info.startdate,
             finished: job.finished !== false
           };
+          if (signer) {
+            message.sigver = 'ed25519-v1/' + signer.keyid;
+            message.prev = signer.chainHeads.get(chainKey(job)) || null;
+            message.sig = signer.sign(message);
+          }
+          return message;
         }
       };
       var conn = pickConnection();
@@ -680,6 +704,32 @@ function createUploader(config, options) {
     }
   }
 
+  var signer = null;
+  if (configBool(config, 'audit_enabled', false)) {
+    var keyPath = config.audit_sign_key ? String(config.audit_sign_key) : '';
+    if (!path.isAbsolute(keyPath)) {
+      throw new Error('audit_sign_key must be an absolute path: ' + keyPath);
+    }
+    try {
+      var keyPem = fs.readFileSync(keyPath);
+      if ((fs.statSync(keyPath).mode & 0o077) !== 0) {
+        console.log('[uploader] warning: audit_sign_key ' + keyPath
+          + ' is readable by group or others; the session users must not be'
+          + ' able to read the signing key');
+      }
+      var keyid = audit.keyId(keyPem);
+      signer = {
+        keyid: keyid,
+        chainHeads: new Map(),
+        sign: function(fields) { return audit.sign(keyPem, fields, keyid); }
+      };
+    } catch (error) {
+      if (error.message.startsWith('cannot read audit_sign_key')) throw error;
+      throw new Error('cannot use audit_sign_key "' + keyPath + '": '
+        + error.message);
+    }
+  }
+
   function resync() {
     // The receiver's state is unknown again: forget what we thought it had and
     // let the caller rescan, so every present log is re-announced and the
@@ -692,7 +742,7 @@ function createUploader(config, options) {
 
   var transport = enabled
     ? createTransport(target, ca, {hostname: hostname, hostkey: hostkey},
-        maxConnections, highWaterMark, resync, resync, verbose)
+        maxConnections, highWaterMark, resync, resync, verbose, signer)
     : null;
 
   var state = {
