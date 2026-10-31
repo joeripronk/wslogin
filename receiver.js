@@ -468,6 +468,7 @@ if (auditApi) {
   accountingPlayback = require('./playback').createPlayback(config, {
     baseDir: __dirname,
     hostname: os.hostname(),
+    auditFor: auditForEntry,
     sso: {user: ssoUserAudit},
     authenticate: function(username, password, callback) {
       accountingPam.authenticate(username, password, function(error) {
@@ -593,6 +594,54 @@ function tailerEndtime(record) {
   }
 }
 
+function chainStatus(chain) {
+  var lastEvent = chain[chain.length - 1].event;
+  if (lastEvent === 'deleted') return 'tombstone';
+  if (chain.some(function(r) { return r.event === 'fork'; })) return 'forked';
+  if (chain.some(function(r) {
+    return ['shrink', 'corrupt', 'chain_mismatch'].indexOf(r.event) !== -1;
+  })) return 'rewritten';
+  return 'clean';
+}
+
+function chainVerified(chain) {
+  var nodes = chain.filter(function(r) {
+    return NODE_EVENTS.indexOf(r.event) !== -1;
+  });
+  if (nodes.length > 0 && nodes.every(function(r) { return r.verified === true; })) {
+    return true;
+  }
+  if (nodes.some(function(r) { return r.verified === false; })) return false;
+  return null;
+}
+
+// What playback's audit columns and banner show for one session: status and
+// verification from the ledger, plus the latest divergence event for the
+// banner. Null when this session has no ledger rows.
+function auditForEntry(entry) {
+  var rows = ledgerIndex.get(entry.hostname);
+  if (!rows) return null;
+  var mine = rows.filter(function(row) {
+    return row.user === entry.username && row.session === entry.session;
+  });
+  if (mine.length === 0) return null;
+  var chain = canonicalChain(mine);
+  if (chain.length === 0) return null;
+  var info = {status: chainStatus(chain), verified: chainVerified(chain),
+    audit: null};
+  for (var i = chain.length - 1; i >= 0; i--) {
+    if (['fork', 'shrink', 'corrupt', 'chain_mismatch']
+        .indexOf(chain[i].event) !== -1) {
+      info.audit = {
+        event: chain[i].event, ts: chain[i].ts,
+        fork_offset: chain[i].fork_offset == null ? null : chain[i].fork_offset
+      };
+      break;
+    }
+  }
+  return info;
+}
+
 function sessionSummary(host, user, session, rows) {
   var chain = canonicalChain(rows);
   var nodes = chain.filter(function(r) {
@@ -601,18 +650,8 @@ function sessionSummary(host, user, session, rows) {
   if (nodes.length === 0) return null;
   var first = nodes[0];
   var last = nodes[nodes.length - 1];
-  var status = 'clean';
-  var lastEvent = chain[chain.length - 1].event;
-  var hasFork = chain.some(function(r) { return r.event === 'fork'; });
-  var hasRewrite = chain.some(function(r) {
-    return ['shrink', 'corrupt', 'chain_mismatch'].indexOf(r.event) !== -1;
-  });
-  if (lastEvent === 'deleted') status = 'tombstone';
-  else if (hasFork) status = 'forked';
-  else if (hasRewrite) status = 'rewritten';
-  var verified = null;
-  if (nodes.every(function(r) { return r.verified === true; })) verified = true;
-  else if (nodes.some(function(r) { return r.verified === false; })) verified = false;
+  var status = chainStatus(chain);
+  var verified = chainVerified(chain);
   var finished = last.finished === true;
   var end = null;
   var endRecord = finished
@@ -1690,9 +1729,49 @@ function handleConnection(ws, request) {
 }
 
 function requestHandler(request, response) {
-  if (auditApi && String(request.url).indexOf('/api/accounting/') === 0) {
-    accounting(request, response);
-    return;
+  if (auditApi) {
+    var url;
+    try {
+      url = new URL(request.url, 'http://localhost');
+    } catch (error) {
+      accountingSend(response, 400, 'application/json; charset=utf-8',
+        JSON.stringify({error: 'bad request'}));
+      return;
+    }
+    if (url.pathname.indexOf('/api/accounting/') === 0) {
+      accounting(request, response);
+      return;
+    }
+    if (accountingPlayback && accountingPlayback.enabled) {
+      if (url.pathname === '/api/playback'
+          || url.pathname.startsWith('/api/playback/')) {
+        accountingPlayback.handle(request, response, url).catch(function(error) {
+          console.error('playback request failed: ' + error.message);
+          if (!response.headersSent) {
+            accountingSend(response, 500, 'application/json; charset=utf-8',
+              JSON.stringify({error: 'internal server error'}));
+          } else if (!response.writableEnded) {
+            response.end();
+          }
+        });
+        return;
+      }
+      if (url.pathname === '/' || url.pathname === '/playback') {
+        response.statusCode = 302;
+        response.setHeader('Location', '/playback/');
+        response.end('');
+        return;
+      }
+      if (url.pathname === '/playback/login') {
+        accountingPlayback.serveStatic(response, 'login.html');
+        return;
+      }
+      if (url.pathname === '/playback/' || url.pathname.startsWith('/playback/')) {
+        var asset = url.pathname.slice('/playback/'.length) || 'index.html';
+        accountingPlayback.serveStatic(response, asset);
+        return;
+      }
+    }
   }
   response.statusCode = 404;
   response.end('');

@@ -1190,6 +1190,18 @@ function titleDescription(titles, lastTitle) {
       shareurl: entry.finished ? null
         : (typeof extra.shareurl == 'string' ? extra.shareurl : null)
     };
+    // Audit columns (status, verified, banner data) come from an optional
+    // auditFor hook the audit server injects; without it they stay null and
+    // the frontend shows nothing extra.
+    if (typeof options.auditFor == 'function') {
+      var auditInfo = options.auditFor(value);
+      value.status = auditInfo && auditInfo.status ? auditInfo.status : null;
+      value.verified = auditInfo
+        ? (auditInfo.verified === true || auditInfo.verified === false
+          ? auditInfo.verified : null)
+        : null;
+      value.audit = auditInfo && auditInfo.audit ? auditInfo.audit : null;
+    }
     metaCache.set(entry.file, {key: key, value: value});
     return value;
   }

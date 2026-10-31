@@ -80,6 +80,7 @@ var els = {
   listStatus: byId('list-status'),
   title: byId('session-title'),
   meta: byId('session-meta'),
+  banner: byId('audit-banner'),
   searchInput: byId('search-input'),
   searchCount: byId('search-count'),
   searchPrev: byId('search-prev'),
@@ -1452,6 +1453,22 @@ function updateSessionHeader(meta) {
   if (meta.size) parts.push(formatBytes(meta.size));
   if (meta.active) parts.push('active');
   els.meta.textContent = parts.join('  |  ');
+  if (els.banner) {
+    if ((meta.status === 'rewritten' || meta.status === 'forked') && meta.audit) {
+      var auditText = 'audit: ' + meta.status;
+      if (meta.audit.fork_offset != null) {
+        auditText += ' at ' + meta.audit.fork_offset + ' bytes';
+      }
+      if (meta.audit.ts != null) {
+        auditText += ' (' + formatDate(meta.audit.ts) + ')';
+      }
+      els.banner.textContent = auditText;
+      els.banner.classList.remove('hidden');
+    } else {
+      els.banner.textContent = '';
+      els.banner.classList.add('hidden');
+    }
+  }
   els.download.classList.remove('hidden');
   els.download.href = API + '/download?u=' + encodeURIComponent(meta.username)
     + '&s=' + encodeURIComponent(meta.session)
@@ -1751,6 +1768,18 @@ function createSessionItem(meta) {
       ? formatDuration(meta.duration / 1000) : '');
   sub.appendChild(date);
   sub.appendChild(duration);
+  if (meta.status) {
+    var statusEl = document.createElement('span');
+    statusEl.className = 'session-status status-' + meta.status;
+    statusEl.textContent = meta.status;
+    sub.appendChild(statusEl);
+  }
+  if (meta.verified === true) {
+    var verifiedEl = document.createElement('span');
+    verifiedEl.className = 'session-verified';
+    verifiedEl.textContent = 'verified';
+    sub.appendChild(verifiedEl);
+  }
 
   button.appendChild(line);
   button.appendChild(sub);
