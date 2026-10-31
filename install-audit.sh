@@ -53,12 +53,24 @@ if [[ -e "$KEY_PATH" ]]; then
   exit 1
 fi
 
-# Read one key from the top-level section of an ini file.
+# Read one key from the top-level section of an ini file (spaces around the
+# separator and inline comments are allowed, like the ini parser the daemons
+# use).
 ini_get() {
   local file="$1" key="$2"
   awk -v key="$key" '
-    substr($0, 1, 1) == "[" { exit }
-    substr($0, 1, length(key) + 1) == key "=" { sub(/^[^=]*=/, ""); print; exit }
+    {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (substr(line, 1, 1) == "[") exit
+      if (line ~ ("^" key "[[:space:]]*=")) {
+        sub(/^[^=]*=[[:space:]]*/, "", line)
+        sub(/[[:space:]]*;.*$/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        print line
+        exit
+      }
+    }
   ' "$file"
 }
 
@@ -72,19 +84,13 @@ ini_set() {
   awk -v key="$key" -v value="$value" '
     BEGIN { top = 1; done = 0; inserted = 0 }
     {
-      if (top) {
-        n = length(key)
-        if (substr($0, 1, n + 1) == key "=" \
-            || substr($0, 1, n + 2) == ";" key "=" \
-            || substr($0, 1, n + 3) == "; " key "=" \
-            || substr($0, 1, n + 2) == "#" key "=" \
-            || substr($0, 1, n + 3) == "# " key "=") {
-          print key "=" value
-          done = 1
-          next
-        }
+      if (top && ($0 ~ ("^[[:space:]]*" key "[[:space:]]*=") \
+          || $0 ~ ("^[;#][[:space:]]*" key "[[:space:]]*="))) {
+        print key "=" value
+        done = 1
+        next
       }
-      if (substr($0, 1, 1) == "[") {
+      if ($0 ~ "^[[:space:]]*\\[") {
         if (top && !done && !inserted) { print key "=" value; inserted = 1 }
         top = 0
       }
@@ -153,10 +159,10 @@ if [[ -f "$AUDIT_CONFIG" ]]; then
   echo "The audit server reads pubkeys live; its policy keys"
   echo "(audit_require_signature, audit_require_hostkey, audit_api,"
   echo "audit_alert_command) stay for the admin."
-elif [[ -f "$CONFIG_FILE" ]]; then
+else
   echo
-  echo "No audit server configuration at $AUDIT_CONFIG; store this public key"
-  echo "on the audit server as <audit_pubkey_dir>/$(hostname)/pubkeys/$KEYID"
+  echo "Store this public key on the audit server as"
+  echo "  <audit_pubkey_dir>/$(hostname)/pubkeys/$KEYID"
   echo
   printf '%s\n' "$PUBKEY"
 fi
