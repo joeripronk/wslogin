@@ -22,7 +22,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exec sudo -- "$SCRIPT_PATH" "$@"
 fi
 
-for file in receiver.js ssl.js template.js receiver.ini RECEIVER.md; do
+for file in receiver.js audit.js ssl.js template.js receiver.ini RECEIVER.md; do
   if [[ ! -f "$SOURCE_DIR/$file" ]]; then
     echo "error: $SOURCE_DIR/$file is missing" >&2
     exit 1
@@ -57,7 +57,7 @@ fi
 
 echo "Installing receiver files in $APP_DIR"
 install -d -o root -g root -m 0755 "$APP_DIR"
-for file in receiver.js ssl.js template.js RECEIVER.md; do
+for file in receiver.js audit.js ssl.js template.js RECEIVER.md; do
   install -o root -g root -m 0644 "$SOURCE_DIR/$file" "$APP_DIR/$file"
 done
 

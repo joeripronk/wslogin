@@ -255,7 +255,7 @@ audit_require_signature=false
 audit_require_hostkey=true          # audit deployments should require hostkeys
 audit_ledger_dir=uploads            # ledger.jsonl lives per host under data_dir
 audit_pubkey_dir=uploads            # <hostname>/pubkeys/<keyid>, multiple allowed
-audit_alert_command=                # optional: run on fork/shrink/gap/chain_mismatch
+audit_alert_command=                # optional: run on fork/shrink/chain_mismatch
 audit_api=true
 ```
 
@@ -266,8 +266,9 @@ it; verification is by stored pubkey, constant-time where applicable. Multiple
 keys per host are allowed: rotation means adding a new keyid (the uploader's
 key file carries its id), and the old pubkey stays verifiable until no chain
 references it — historical signatures must keep validating. `audit_alert_command`
-is a shell command run on fork/shrink/gap/chain_mismatch events (no command
-by default: logging only); it must not receive log content.
+is a shell command run on fork/shrink/chain_mismatch events (no command
+by default: logging only; gaps are recorded in ledger rows and do not alert);
+it must not receive log content.
 
 ## Limitations (state them in RECEIVER.md)
 
@@ -320,17 +321,17 @@ by default: logging only); it must not receive log content.
 
 ## Checklist
 
-- [ ] `audit.js` shared module with canonical payload and node-encoding test
+- [x] `audit.js` shared module with canonical payload and node-encoding test
       vectors.
-- [ ] termd write buffer: bounded unconfirmed queue, retry on failed append,
+- [x] termd write buffer: bounded unconfirmed queue, retry on failed append,
       explicit gap record on overflow.
-- [ ] Sig/prev/sigver validation, multi-pubkey per host (rotation), alert hook,
+- [x] Sig/prev/sigver validation, multi-pubkey per host (rotation), alert hook,
       endpoint pagination.
-- [ ] Uploader signs announces; key file mode checked at startup.
-- [ ] Receiver verifies signatures and writes the append-only ledger.
-- [ ] Non-append transitions recorded: fork/shrink/corrupt/deleted.
-- [ ] Chain head tracking survives reconnect (server chain wins).
-- [ ] Accounting endpoints + CSV/JSONL export.
-- [ ] Replay columns + banner; reconnect links for active sessions.
-- [ ] `install-audit.sh`, config docs, RECEIVER.md protocol update.
-- [ ] All audit features default off; nothing changes for existing deployments.
+- [x] Uploader signs announces; key file mode checked at startup.
+- [x] Receiver verifies signatures and writes the append-only ledger.
+- [x] Non-append transitions recorded: fork/shrink/corrupt/deleted.
+- [x] Chain head tracking survives reconnect (server chain wins).
+- [x] Accounting endpoints + CSV/JSONL export.
+- [x] Replay columns + banner; reconnect links for active sessions.
+- [x] `install-audit.sh`, config docs, RECEIVER.md protocol update.
+- [x] All audit features default off; nothing changes for existing deployments.

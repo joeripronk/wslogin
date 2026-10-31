@@ -49,6 +49,8 @@ upload_high_water_bytes=1048576
 upload_ca=/etc/wslogin/upload-ca.pem
 upload_debug=false
 upload_append_verbose=false
+audit_enabled=false
+audit_sign_key=/etc/wslogin/audit-ed25519.pem
 ```
 
 - `upload_enabled` defaults to `false`.
@@ -85,6 +87,14 @@ upload_append_verbose=false
   full state. Append itself is always enabled; this switch only changes how much
   the receiver talks. It is read on both the uploader and the receiver and must
   match on both.
+- `audit_enabled` makes the uploader sign every announce with an ed25519 key,
+  turning the receiver into an audit server when it stores the matching pubkey.
+  Defaults to `false`; see the Audit section for the fields and chain rules.
+- `audit_sign_key` is the ed25519 private key used for signing. It must be an
+  absolute path readable by the service user through its group
+  (`root:wslogin 0640`); generate the keypair with `install-audit.sh`, which
+  prints the public key to store on the audit server. Multiple keys per host
+  are allowed for rotation.
 
 ## Receiver configuration
 
@@ -97,6 +107,11 @@ receiver_active_template=active/<hostname>/<username>/<session>.json
 receiver_store_template=archive/<%date YYYY-mm-dd>/<hostname>/<username>/<session>.json
 receiver_debug=false
 upload_append_verbose=false
+audit_require_signature=false
+audit_ledger_dir=uploads
+audit_pubkey_dir=uploads
+audit_alert_command=
+audit_api=false
 ```
 
 - `receiver_port` is the port `receiver.js` listens on. Defaults to
@@ -126,6 +141,23 @@ upload_append_verbose=false
   state only for a full match, an empty store, a pointer mismatch, or a stale
   append. `true` answers every announce with the full state. Append is always
   enabled; this switch only changes verbosity and must match the uploader's.
+- `audit_require_signature` rejects unsigned announces and announces whose
+  signature does not verify against a stored pubkey, with `retryable:false`.
+  Defaults to `false`: unsigned announces are accepted as before and
+  unverifiable ones are logged. Audit deployments should also set
+  `receiver_require_hostkey` to `true`.
+- `audit_pubkey_dir` is where stored pubkeys live, at
+  `<hostname>/pubkeys/<keyid>`. Multiple keys per host are allowed: rotation
+  means adding a new keyid and old pubkeys keep validating. Defaults to
+  `receiver_data_dir`. Generate keys with `install-audit.sh`.
+- `audit_ledger_dir` is where the append-only ledger lives, one file per host
+  at `<hostname>/ledger.jsonl`. Defaults to `receiver_data_dir`.
+- `audit_alert_command` is an optional shell command run on fork, shrink and
+  chain_mismatch events (logging only by default). It must not receive log
+  content. Buffer gaps are recorded in the ledger as accepted node rows; they
+  do not trigger the alert command.
+- `audit_api` hosts the accounting API and playback on the receiver's HTTP
+  listener. Defaults to `false`; see the Audit section.
 - TLS is controlled by the shared `[https]` section. When enabled, the server
   serves `wss` (and `ws` too, unless `allow_http` is disabled).
 
@@ -235,6 +267,13 @@ User=wslogin
 WantedBy=multi-user.target
 ```
 
+On an audit deployment the receiver is the audit server: one process (the same
+`node receiver.js` unit) with the extended receiver hosting verification, the
+ledger, playback and the accounting API on one listener when `audit_api=true`.
+Run `install-audit.sh` on each source machine to generate its signing keypair;
+it prints the public key to store on the audit server as
+`uploads/<hostname>/pubkeys/<keyid>`.
+
 ## Protocol
 
 Uploads use one or more WebSocket connections to `upload_url`. Each connection
@@ -266,7 +305,10 @@ connection is open:
   "sha256": "9f86d0818...",
   "offset": 100000,
   "startdate": 1761177600,
-  "finished": false
+  "finished": false,
+  "sigver": "ed25519-v1/<keyid>",
+  "prev": null,
+  "sig": "<base64 ed25519 signature>"
 }
 ```
 
@@ -284,6 +326,9 @@ connection is open:
 | `offset`   | no       | file pointer: bytes the server is expected to already have; `0` for a finished log or first snapshot |
 | `startdate`| no       | session start, seconds since the epoch          |
 | `finished` | no       | `false` for an active snapshot, default `true`  |
+| `sigver`   | no       | signature version and key id, `ed25519-v1/<keyid>` (1-16 hex chars); present only when the uploader signs |
+| `prev`     | no       | lowercase hex SHA-256 of the previously accepted chain node; `null` on the first |
+| `sig`      | no       | 88-char standard base64 ed25519 signature over the canonical payload (see Audit) |
 
 ### 2. State and integrity check
 
@@ -462,6 +507,99 @@ unsupported `kind`, a bad or missing hostkey and an oversized `size`. Use
 `retryable:false` for those. A connection-level error without an `id` applies to
 every stream on that connection.
 
+## Audit
+
+When the uploader signs (`audit_enabled`) and the receiver stores the matching
+pubkeys, the receiver becomes an audit server. The protocol stays backward
+compatible: announces without `sigver`/`prev`/`sig` keep working unchanged, and
+unsigned announces are accepted unless `audit_require_signature` is set.
+
+The signature covers a canonical payload: the announce fields in fixed order,
+separated by `\n` — `sigver`, `hostname`, `username`, `session`, `kind`, `size`,
+`sha256`, `offset`, `startdate`, `finished`, `prev` — with the exact values as
+announced and `prev` the literal string `null` for the first node. `sigver` is
+`ed25519-v1/<keyid>`, where the keyid is the first 16 hex characters of the
+SHA-256 of the DER SPKI of the signing key, so signatures stay attributable per
+key across rotations. The canonical node encoding (what `prev` hashes) uses the
+same fields, order and separators, computed on the accepted announce, so both
+sides derive the same digest for the same node. Validation before verification:
+`prev` is 64-char lowercase hex or `null`, `sig` is 88-char standard base64;
+an unknown `sigver` is rejected `retryable:false` when signatures are required
+and treated as unsigned otherwise.
+
+Chain rules on the audit server:
+
+- The first accepted node has `prev = null`.
+- A normal append continues the chain: the new node's `prev` is the digest of
+  the previously accepted node and its `offset` is that node's `size`. Appends
+  are recorded as ordinary accepted-node rows.
+- A full upload whose content is not the extension implied by `prev` (the
+  go-wrong/replace path) is accepted and recorded as a `fork` event with
+  `fork_offset` = the previous accepted size.
+- A `finished` copy that does not extend the last accepted node exactly (the
+  tailer included) is a `fork` event with `finished:true`.
+- Announced `size` smaller than `offset` (truncation) is recorded as a `shrink`
+  event: the receiver reports its real state and lets the uploader re-send in
+  full, and the fork gets recorded at `end`.
+- Prune/gone writes a tombstone row with the last accepted node.
+- The server's chain wins: an announced `prev` that differs from the server's
+  chain head is logged as `chain_mismatch`, and state replies carry an optional
+  `chain` field so the uploader adopts the server chain for subsequent
+  signatures. A pure state confirmation after a reconnect is adoption, not
+  divergence.
+
+The ledger is the audit record; log files stay stored as-is. It is append-only
+JSONL, one file per host (`<audit_ledger_dir>/<hostname>/ledger.jsonl`), never
+rewritten or pruned automatically — export is the archival path and rotation is
+admin-driven after export. A failed ledger append queues the row in memory and
+retries with backoff; a queue overflow collapses into one summary row at the
+next successful write and logs the loss. `audit_alert_command` (when set) runs
+on fork, shrink and chain_mismatch events and must not receive log content;
+buffer gaps are recorded in the ledger as accepted node rows, not as alerts.
+
+Accounting is derived from the ledger plus the per-file metadata the receiver
+already keeps, with an in-memory index rebuilt at startup. When `audit_api` is
+on, the receiver hosts these endpoints on its HTTP listener, together with
+playback:
+
+| Endpoint (audit API)                            | Returns |
+|-------------------------------------------------|---------|
+| `GET /api/accounting/sessions?hostname=&username=&from=&to=&status=` | per session: identity, start, end, duration, snapshot count, final sha256, status `clean` / `rewritten` / `forked` / `tombstone`, signature verification result |
+| `GET /api/accounting/usage?group_by=host\|user` | session counts and total minutes per host/user over a time window |
+| `GET /api/accounting/ledger?hostname=&session=` | the full chain for one session, canonical order |
+| `GET /api/accounting/export?format=jsonl\|csv`  | the ledger, for archival |
+
+Auth reuses the playback auth (login cookie + SSO, PAM); there is no per-user
+restriction on the audit API by default (same model as playback today), with
+the sso-group option already available. List endpoints support
+`offset`/`limit` pagination (default page size 100). Duration for unfinished
+sessions is last-record time minus start; snapshot count measures the chain,
+not output.
+
+Replay on an audit server shows the bytes as accepted; the audit trail records
+detection, it does not restore the pre-fork view beyond the last accepted
+prefix. Sessions with status `rewritten` or `forked` replay with a banner
+naming the fork offset and event time; `clean` sessions may show a verified
+badge. Live access stays on the source host through the header's view/share
+links; replay of tombstoned sessions shows the last accepted snapshot plus the
+deleted-session tailer.
+
+Limitations:
+
+- Fabricated appends are undetectable: a user can append fake output lines to
+  their own log and the chain continues normally.
+- A session deleted before its first accepted snapshot leaves only a tombstone.
+- Users cannot stop or block the uploader (it runs as the service user), but a
+  shared primary group gives group members rw on each other's recordings;
+  audit assumes private groups — enforce it.
+- The signing key lives on the source machine readable by the service user: a
+  root-level compromiser of that host can forge its whole chain. The threat
+  model is other users of the host, not its root.
+- The audit server trusts the uploader's word for *when* it saw bytes (chain
+  order), not for what they meant. A killed or crashed termd daemon loses only
+  its unconfirmed in-RAM record queue; everything on disk survives, and the
+  uploader re-announces every present log after a reconnect.
+
 ## Suggested server layout
 
 With the example templates:
@@ -609,7 +747,8 @@ wss.on('connection', (ws) => {
 ## Future work
 
 - Compression (per-message deflate) for large logs.
-- Signed uploads (HMAC of the announce message and file with `hostkey`) instead
-  of sending the hostkey on every connection.
+- Signed uploads are implemented for audit: ed25519 signatures over a canonical
+  announce payload with a per-session chain (see the Audit section). The older
+  HMAC-with-hostkey idea is superseded by it.
 - Server-side restore: feed the log back into wslogin.
 - Deletion and retention APIs.

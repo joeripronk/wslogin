@@ -22,7 +22,7 @@ if [[ "${EUID}" -ne 0 ]]; then
   exec sudo -- "$SCRIPT_PATH" "$@"
 fi
 
-for file in uploader.js template.js RECEIVER.md; do
+for file in uploader.js audit.js template.js RECEIVER.md; do
   if [[ ! -f "$SOURCE_DIR/$file" ]]; then
     echo "error: $SOURCE_DIR/$file is missing" >&2
     exit 1
@@ -71,7 +71,7 @@ fi
 
 echo "Installing uploader files in $APP_DIR"
 if [[ "$SOURCE_DIR" != "$APP_DIR" ]]; then
-  for file in uploader.js template.js RECEIVER.md; do
+  for file in uploader.js audit.js template.js RECEIVER.md; do
     install -o root -g root -m 0644 "$SOURCE_DIR/$file" "$APP_DIR/$file"
   done
 fi
