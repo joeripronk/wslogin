@@ -93,8 +93,10 @@ audit_sign_key=/etc/wslogin/audit-ed25519.pem
 - `audit_sign_key` is the ed25519 private key used for signing. It must be an
   absolute path readable by the service user through its group
   (`root:wslogin 0640`); generate the keypair with `install-audit.sh`, which
-  prints the public key to store on the audit server. Multiple keys per host
-  are allowed for rotation.
+  wires this machine's uploader configuration, restarts its service and
+  registers the public key directly when the audit server is local (printing
+  it for the admin when it is not). Multiple keys per host are allowed for
+  rotation.
 
 ## Receiver configuration
 
@@ -149,7 +151,8 @@ audit_api=false
 - `audit_pubkey_dir` is where stored pubkeys live, at
   `<hostname>/pubkeys/<keyid>`. Multiple keys per host are allowed: rotation
   means adding a new keyid and old pubkeys keep validating. Defaults to
-  `receiver_data_dir`. Generate keys with `install-audit.sh`.
+  `receiver_data_dir`. Generate keys with `install-audit.sh`; it registers the
+  pubkey directly when the audit server runs on the same machine.
 - `audit_ledger_dir` is where the append-only ledger lives, one file per host
   at `<hostname>/ledger.jsonl`. Defaults to `receiver_data_dir`.
 - `audit_alert_command` is an optional shell command run on fork, shrink and
@@ -270,9 +273,12 @@ WantedBy=multi-user.target
 On an audit deployment the receiver is the audit server: one process (the same
 `node receiver.js` unit) with the extended receiver hosting verification, the
 ledger, playback and the accounting API on one listener when `audit_api=true`.
-Run `install-audit.sh` on each source machine to generate its signing keypair;
-it prints the public key to store on the audit server as
-`uploads/<hostname>/pubkeys/<keyid>`.
+Run `install-audit.sh` on each source machine to generate its signing keypair,
+wire that machine's uploader configuration (restarting its service) and, when
+the audit server runs on the same machine, register the public key directly as
+`uploads/<hostname>/pubkeys/<keyid>`; otherwise it prints the public key for
+the admin to store there. The server policy keys stay for the admin to flip
+once every source machine is onboarded.
 
 ## Protocol
 
