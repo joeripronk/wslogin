@@ -553,7 +553,8 @@ JSONL, one file per host (`<audit_ledger_dir>/<hostname>/ledger.jsonl`), never
 rewritten or pruned automatically — export is the archival path and rotation is
 admin-driven after export. A failed ledger append queues the row in memory and
 retries with backoff; a queue overflow collapses into one summary row at the
-next successful write and logs the loss. `audit_alert_command` (when set) runs
+next successful write, recording the dropped count in that row, and logs the
+loss. `audit_alert_command` (when set) runs
 on fork, shrink and chain_mismatch events and must not receive log content;
 buffer gaps are recorded in the ledger as accepted node rows, not as alerts.
 

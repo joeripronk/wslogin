@@ -117,6 +117,7 @@ var auditActive = auditRequireSig || alertCommand !== ''
 var LEDGER_EVENTS = ['accepted', 'append', 'fork', 'shrink', 'corrupt',
   'deleted', 'finished', 'chain_mismatch'];
 var LEDGER_ALERTS = ['fork', 'shrink', 'chain_mismatch'];
+var NODE_EVENTS = ['accepted', 'append', 'fork', 'finished'];
 var LEDGER_QUEUE_MAX = 1000;
 var LEDGER_RETRY_BASE_MS = 1000;
 var LEDGER_RETRY_MAX_MS = 60000;
@@ -222,9 +223,12 @@ function ledgerWriteRow(hostname, row) {
   queue.push(row);
   if (queue.length > LEDGER_QUEUE_MAX) {
     // overflow: collapse to a summary row at the next successful write
+    var dropped = queue.length - 1;
     console.error('ledger queue for ' + hostname + ' overflowed, dropping '
-      + (queue.length - 1) + ' row(s)');
-    ledgerQueues.set(hostname, [queue[queue.length - 1]]);
+      + dropped + ' row(s)');
+    var retained = queue[queue.length - 1];
+    if (retained) retained.dropped = dropped;
+    ledgerQueues.set(hostname, [retained]);
     queue = ledgerQueues.get(hostname);
   }
   flushLedger(hostname);
@@ -278,9 +282,9 @@ function ledgerEvent(event, canonical, sig, verified, forkOffset) {
     session: canonical.session, event: event,
     sigver: canonical.sigver == null ? null : canonical.sigver,
     kind: canonical.kind, size: canonical.size, sha256: canonical.sha256,
-    offset: canonical.offset == null ? 0 : canonical.offset,
+    offset: canonical.offset == null ? null : canonical.offset,
     startdate: canonical.startdate == null ? null : canonical.startdate,
-    finished: canonical.finished === true,
+    finished: canonical.finished == null ? null : canonical.finished === true,
     prev: canonical.prev == null ? null : canonical.prev,
     sig: sig == null ? null : sig,
     verified: verified == null ? null : verified
@@ -319,7 +323,13 @@ function rebuildChainHeads() {
         continue;
       }
       if (LEDGER_EVENTS.indexOf(row.event) === -1) continue;
-      if (row.event === 'chain_mismatch') continue;
+      if (row.event === 'deleted') {
+        // a tombstone deletes the head, matching the runtime behaviour
+        chainHeads.delete(row.host + '/' + row.user + '/' + row.session);
+        sessions++;
+        continue;
+      }
+      if (NODE_EVENTS.indexOf(row.event) === -1) continue;
       setHead(row.host, row.user, row.session, canonicalFromRow(row));
       sessions++;
     }
@@ -343,7 +353,6 @@ if (auditActive) {
 var auditApi = configBool('audit_api', false);
 var API_PAGE_SIZE = 100;
 var API_MAX_PAGE = 1000;
-var NODE_EVENTS = ['accepted', 'append', 'fork', 'finished'];
 var ledgerIndex = new Map(); // hostname -> rows in file order
 var accountingPlayback = null;
 

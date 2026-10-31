@@ -233,7 +233,8 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
       stream.settled = true;
       stream.phase = 'synced';
       clearStreamTimer(stream);
-      acceptChain(stream, message.chain);
+      // a pure in-sync confirm records no new node on the server, so our
+      // head must not move either; adoption is handled above
       stream.resolve();
       schedulePending();
       return;
@@ -724,7 +725,6 @@ function createUploader(config, options) {
         sign: function(fields) { return audit.sign(keyPem, fields, keyid); }
       };
     } catch (error) {
-      if (error.message.startsWith('cannot read audit_sign_key')) throw error;
       throw new Error('cannot use audit_sign_key "' + keyPath + '": '
         + error.message);
     }
