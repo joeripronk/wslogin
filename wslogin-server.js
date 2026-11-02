@@ -479,9 +479,9 @@ function termd_resume(meta) {
 
 // Publish the resolved session log layout for the termd CLI: daemons
 // started with `termd new` write their recording to session_dir with the
-// same template wslogin uses (see sessionLogPath in termd.js), so
+// same template wslogin uses (see sessionLogPath in termd/termd.js), so
 // playback and the uploader see CLI sessions like wslogin's own. The
-// marker carries the server-resolved paths; termd.js cannot resolve a
+// marker carries the server-resolved paths; termd/termd.js cannot resolve a
 // relative session_dir against the app dir itself.
 function termd_write_logs_marker() {
   try {
