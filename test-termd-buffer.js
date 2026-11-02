@@ -81,6 +81,38 @@ setTimeout(function () {
   assert.deepStrictEqual(out5.map(function (r) { return r.d; }),
     ['a'.repeat(100), '{"dropped":1,"note":"buffered gap"}']);
 
+  // multibyte pty output is routine shell text (box drawing, accents, emoji)
+  // and must count in utf8 bytes, the unit bufferFlush deducts in: if
+  // enqueue counted utf16 code units, pendingBytes would drift negative
+  // here and the byte cap would admit three times more than it reports
+  fs.mkdirSync(path.join(dir, 'utf8'));
+  var b6 = createWriteBuffer(path.join(dir, 'utf8', 'log.jsonl'));
+  var wide = '\u2500'.repeat(3000);
+  b6.appendLog({ t: 16, d: wide, c: 1 });
+  assert.equal(b6.pending(), 0);
+  assert.equal(b6.bytes(), 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'utf8', 'log.jsonl'), 'utf8')).d, wide);
+
+  var b7 = createWriteBuffer(path.join(dir, 'utf8b', 'log.jsonl'),
+    { maxBytes: 78, retryMs: 1000 });
+  b7.appendLog({ t: 17, d: 'a'.repeat(30), c: 1 }); // fails, queued (52 bytes)
+  b7.appendLog({ t: 18, d: '\u2500'.repeat(3), c: 1 }); // 22 code units would
+  // fit the remaining 26, the 31 utf8 bytes do not -> dropped
+  assert.equal(b7.pending(), 1);
+  assert.equal(b7.bytes(), 52);
+  fs.mkdirSync(path.join(dir, 'utf8b'));
+  b7.appendLog({ t: 19, d: 'x', c: 1 }); // the gap takes its slot unchecked
+  // (63 bytes, itself over the cap), so this record no longer fits and is
+  // dropped along with it
+  assert.equal(b7.pending(), 0);
+  assert.equal(b7.bytes(), 0);
+  var outb = lines(path.join(dir, 'utf8b', 'log.jsonl'));
+  assert.equal(outb.length, 2);
+  assert.deepStrictEqual([outb[0].t, outb[0].c], [17, 1]);
+  assert.equal(outb[1].c, 6);
+  assert.deepStrictEqual(JSON.parse(outb[1].d),
+    { dropped: 1, note: 'buffered gap' });
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('test-termd-buffer: all assertions passed');
 }, 150);

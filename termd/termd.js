@@ -188,6 +188,7 @@ function createWriteBuffer(logfile, opts) {
   var retryTimer = null;
 
   function bufferEnqueue(text) {
+    var bytes = Buffer.byteLength(text);
     if (pendingGap) {
       var gap = JSON.stringify({ t: now(), c: 6, d: JSON.stringify(
         { dropped: pendingDropped, note: 'buffered gap' }) }) + '\n';
@@ -196,14 +197,16 @@ function createWriteBuffer(logfile, opts) {
       pendingGap = false;
       pendingDropped = 0;
     }
-    if (pendingRecords.length >= maxRecords
-        || pendingBytes + text.length > maxBytes) {
+    // accounting must use utf8 bytes, the same unit bufferFlush deducts in:
+    // with text.length here (utf16 code units) records holding multibyte
+    // pty output would count short and pendingBytes could go negative
+    if (pendingRecords.length >= maxRecords || pendingBytes + bytes > maxBytes) {
       pendingDropped++;
       pendingGap = true;
       return false;
     }
     pendingRecords.push(text);
-    pendingBytes += text.length;
+    pendingBytes += bytes;
     return true;
   }
 
@@ -243,7 +246,8 @@ function createWriteBuffer(logfile, opts) {
     bufferFlush();
   }
 
-  return { appendLog: appendLog, pending: function () { return pendingRecords.length; } };
+  return { appendLog: appendLog, pending: function () { return pendingRecords.length; },
+    bytes: function () { return pendingBytes; } };
 }
 
 function createOscState() {
@@ -386,8 +390,12 @@ function runSession(cols, rows) {
   }
 
   function sendSnapshot(conn) {
-    conn.ws.send('\x00' + JSON.stringify({ cmd: 'attached', id: id, cols: session.cols, rows: session.rows }));
-    conn.ws.send('\x00' + JSON.stringify({ cmd: 'resize', cols: session.cols, rows: session.rows }));
+    // the connection may already be going away: a failed frame send here
+    // must not stop the snapshot below
+    try {
+      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'attached', id: id, cols: session.cols, rows: session.rows }));
+      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'resize', cols: session.cols, rows: session.rows }));
+    } catch (e) {}
     // term.write is async and the write queue can still hold the last pty
     // chunks: their bytes are already broadcast, so they will never reach
     // this new client again and a snapshot taken before the queue drains
@@ -398,7 +406,13 @@ function runSession(cols, rows) {
     term.write('', function () {
       // serialize() does not carry any OSC colour state, so the preamble
       // replays the palette and fg/bg/cursor settings the live stream had set
-      if (conn.ws.readyState === 1) conn.ws.send('\u0001' + oscPreamble(osc) + serializeSession());
+      // a throw must not take the daemon down: this callback runs outside
+      // any message-handler catch, and serializeSession reads private api
+      try {
+        if (conn.ws.readyState === 1) conn.ws.send('\u0001' + oscPreamble(osc) + serializeSession());
+      } catch (e) {
+        console.error('termd: snapshot failed: ' + e.message);
+      }
     });
   }
 
@@ -424,6 +438,10 @@ function runSession(cols, rows) {
   }
 
   function cleanup() {
+    // last chance for the buffer: the retry timer is unref'd, so exiting
+    // with appends still failing would otherwise drop the queue silently
+    // on a perfectly graceful exit, taking this session's c:3 record with it
+    try { bufferFlush(); } catch (e) {}
     try { fs.unlinkSync(sockPath(id)); } catch (e) {}
     try { fs.unlinkSync(metaPath(id)); } catch (e) {}
     process.exit(0);
@@ -544,7 +562,9 @@ function runSession(cols, rows) {
       return;
     }
     var conn = { ws: ws, index: ++nextIndex, session: null, owner: false, pending: '' };
-    ws.on('message', function (raw) { onClient(conn, raw); });
+    ws.on('message', function (raw) {
+      try { onClient(conn, raw); } catch (e) { console.error('termd: client message failed: ' + e.message); }
+    });
     ws.on('error', function () {});
     ws.on('close', function () { detachConn(conn); });
   });
