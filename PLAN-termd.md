@@ -1,8 +1,8 @@
 # termd — own tmux/sudosh3-style reattachable terminal daemon
 
-Plan for a new project (`github.com/joeripronk/termd`) that replaces the
-tmux + server-side-replay architecture of wslogin. Working branch in the
-wslogin repo: `wslogin-new-term`.
+The plan for the termd session daemon, now in this repo as `termd/`, which
+replaced the tmux + server-side-replay architecture of wslogin. It was
+planned and built on the `wslogin-new-term` branch before landing here.
 
 ## Why
 

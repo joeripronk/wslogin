@@ -1,6 +1,6 @@
 'use strict';
 
-// termd-bridge.js - wslogin side of termd (github.com/joeripronk/termd).
+// termd-bridge.js - wslogin side of the bundled termd daemon (termd/termd.js).
 //
 // In termd mode wslogin-server is a thin proxy: a per-session termd
 // daemon (spawned as the session user) owns the shell pty, the terminal
