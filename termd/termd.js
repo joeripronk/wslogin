@@ -318,7 +318,16 @@ function runSession(cols, rows) {
   function sendSnapshot(conn) {
     conn.ws.send('\x00' + JSON.stringify({ cmd: 'attached', id: id, cols: session.cols, rows: session.rows }));
     conn.ws.send('\x00' + JSON.stringify({ cmd: 'resize', cols: session.cols, rows: session.rows }));
-    conn.ws.send('\x01' + serializeSession());
+    // term.write is async and the write queue can still hold the last pty
+    // chunks: their bytes are already broadcast, so they will never reach
+    // this new client again and a snapshot taken before the queue drains
+    // would miss them (blank patches where the prompt was just painted).
+    // an empty write's callback runs after the pending queue (callbacks
+    // queue in write order), so it is the barrier: serialize there, when
+    // the model matches everything already broadcast.
+    term.write('', function () {
+      if (conn.ws.readyState === 1) conn.ws.send('\x01' + serializeSession());
+    });
   }
 
   function info() {
