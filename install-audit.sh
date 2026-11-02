@@ -7,7 +7,7 @@ set -euo pipefail
 # when the audit server runs on this machine (its receiver configuration
 # exists) the public key is stored directly as
 # <audit_pubkey_dir>/<hostname>/pubkeys/<keyid>. The server policy keys
-# (audit_require_signature, audit_require_hostkey, audit_api,
+# (audit_require_signature, receiver_require_hostkey, audit_api,
 # audit_alert_command) stay for the audit server admin to flip once every
 # source machine is onboarded. Run this once per host and once per key
 # rotation: the audit server keeps every pubkey a chain references, so old
@@ -157,7 +157,7 @@ if [[ -f "$AUDIT_CONFIG" ]]; then
     chmod 0644 "$KEY_FILE"
   fi
   echo "The audit server reads pubkeys live; its policy keys"
-  echo "(audit_require_signature, audit_require_hostkey, audit_api,"
+  echo "(audit_require_signature, receiver_require_hostkey, audit_api,"
   echo "audit_alert_command) stay for the admin."
 else
   echo

@@ -191,13 +191,20 @@ function checkSignature(message) {
     message.sigver.slice('ed25519-v1/'.length));
   if (key === undefined) return auditRequireSig ? 'cannot read pubkey' : {verified: false};
   if (key === null) return auditRequireSig ? 'unknown keyid' : {verified: false};
-  var keyid = audit.keyId(key);
-  if (keyid !== message.sigver.slice('ed25519-v1/'.length)) {
-    return auditRequireSig ? 'pubkey does not match keyid' : {verified: false};
+  // a stored key file can be unparseable: an empty touched file or a
+  // wrong-format PEM (RSA, a private key) makes keyId or crypto.verify
+  // throw, and that must not take the whole receiver down with it
+  try {
+    var keyid = audit.keyId(key);
+    if (keyid !== message.sigver.slice('ed25519-v1/'.length)) {
+      return auditRequireSig ? 'pubkey does not match keyid' : {verified: false};
+    }
+    return audit.verify(key, canonicalFromAnnounce(message), message.sig)
+      ? {verified: true}
+      : (auditRequireSig ? 'bad signature' : {verified: false});
+  } catch (error) {
+    return auditRequireSig ? 'bad signature' : {verified: false};
   }
-  return audit.verify(key, canonicalFromAnnounce(message), message.sig)
-    ? {verified: true}
-    : (auditRequireSig ? 'bad signature' : {verified: false});
 }
 
 function runAlert(event, meta) {
@@ -1718,11 +1725,17 @@ function handleConnection(ws, request) {
   var conn = {ws: ws, streams: new Map()};
   console.log('connection from ' + remote);
   ws.on('message', function(data, isBinary) {
-    if (isBinary) {
-      handleBinary(conn, Buffer.isBuffer(data) ? data : Buffer.from(data));
-    } else {
-      handleText(conn, Buffer.isBuffer(data) ? data.toString()
-        : String(data));
+    try {
+      if (isBinary) {
+        handleBinary(conn, Buffer.isBuffer(data) ? data : Buffer.from(data));
+      } else {
+        handleText(conn, Buffer.isBuffer(data) ? data.toString()
+          : String(data));
+      }
+    } catch (error) {
+      // one handler throwing must not take down the receiver for every
+      // other host that happens to be connected on this port
+      console.error('message handler failed: ' + error.message);
     }
   });
   ws.on('close', function() {
