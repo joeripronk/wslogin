@@ -246,6 +246,65 @@ function createWriteBuffer(logfile, opts) {
   return { appendLog: appendLog, pending: function () { return pendingRecords.length; } };
 }
 
+function createOscState() {
+  return { palette: {}, fg: null, bg: null, cur: null };
+}
+
+function rgbSpec(rgb) {
+  function byte(v) {
+    v = Math.max(0, Math.min(255, v | 0));
+    return (v < 16 ? '0' : '') + v.toString(16);
+  }
+  return '#' + byte(rgb[0]) + byte(rgb[1]) + byte(rgb[2]);
+}
+
+// tracks xterm colour events (OSC 4/10/11/12 set, 104/110/111/112 restore);
+// type 0 is a report reply that changes nothing
+function applyColorEvents(state, events) {
+  if (!Array.isArray(events)) events = [events];
+  events.forEach(function (ev) {
+    if (!ev || ev.type === 0) return;
+    if (ev.type === 1) {
+      if (ev.index === undefined || !ev.color) return;
+      if (ev.index < 256) {
+        state.palette[ev.index] = rgbSpec(ev.color);
+      } else if (ev.index === 256) {
+        state.fg = rgbSpec(ev.color);
+      } else if (ev.index === 257) {
+        state.bg = rgbSpec(ev.color);
+      } else if (ev.index === 258) {
+        state.cur = rgbSpec(ev.color);
+      }
+    } else if (ev.type === 2) {
+      if (ev.index === undefined) {
+        state.palette = {};
+      } else if (ev.index < 256) {
+        delete state.palette[ev.index];
+      } else if (ev.index === 256) {
+        state.fg = null;
+      } else if (ev.index === 257) {
+        state.bg = null;
+      } else if (ev.index === 258) {
+        state.cur = null;
+      }
+    }
+  });
+}
+
+function oscPreamble(state) {
+  var out = '';
+  var indices = Object.keys(state.palette).map(Number).sort(function (a, b) { return a - b; });
+  if (indices.length) {
+    out += '\u001b]4';
+    indices.forEach(function (i) { out += ';' + i + ';' + state.palette[i]; });
+    out += '\u001b\\';
+  }
+  if (state.fg) out += '\u001b]10;' + state.fg + '\u001b\\';
+  if (state.bg) out += '\u001b]11;' + state.bg + '\u001b\\';
+  if (state.cur) out += '\u001b]12;' + state.cur + '\u001b\\';
+  return out;
+}
+
 function runSession(cols, rows) {
   var pty = require('node-pty');
   var WebSocket = require('ws');
@@ -271,6 +330,17 @@ function runSession(cols, rows) {
   var term = new Terminal({ allowProposedApi: true, cols: cols, rows: rows, scrollback: SCROLLBACK });
   var ser = new SerializeAddon();
   term.loadAddon(ser);
+
+  // xterm's own colour events carry exactly the state the browser renderer
+  // consumes; this is private api, so if it is missing we keep no colour state
+  // and the snapshots behave as before
+  var osc = createOscState();
+  try {
+    var inputHandler = term._core._inputHandler;
+    if (inputHandler._onColor && typeof inputHandler._onColor.event === 'function') {
+      inputHandler._onColor.event(function (events) { applyColorEvents(osc, events); });
+    }
+  } catch (e) {}
   term.onTitleChange(function (t) { session.title = t; });
   session.term = term; session.ser = ser;
 
@@ -326,7 +396,9 @@ function runSession(cols, rows) {
     // queue in write order), so it is the barrier: serialize there, when
     // the model matches everything already broadcast.
     term.write('', function () {
-      if (conn.ws.readyState === 1) conn.ws.send('\x01' + serializeSession());
+      // serialize() does not carry any OSC colour state, so the preamble
+      // replays the palette and fg/bg/cursor settings the live stream had set
+      if (conn.ws.readyState === 1) conn.ws.send('\u0001' + oscPreamble(osc) + serializeSession());
     });
   }
 
@@ -967,4 +1039,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { createWriteBuffer: createWriteBuffer };
+module.exports = { createWriteBuffer: createWriteBuffer, createOscState: createOscState, applyColorEvents: applyColorEvents, oscPreamble: oscPreamble };
