@@ -450,7 +450,18 @@ function runSession(cols, rows) {
     }
   });
   session.pty.on('resize', function (size) {
+    // the shell can resize its own terminal (resize command, stty, full-screen
+    // apps); the model, the log and the other clients must follow the pty too,
+    // else future writes wrap at the old geometry, the log misses the size
+    // change, and a snapshot no longer matches what a client attached at the
+    // real size would see; the guards below also make the echo of our own
+    // applyResize's pty.resize call a no-op
+    if (!validSize(size.cols, size.rows)) return;
+    if (size.cols === session.cols && size.rows === session.rows) return;
     session.cols = size.cols; session.rows = size.rows;
+    term.resize(size.cols, size.rows);
+    appendLog({ t: now(), d: JSON.stringify({ cmd: 'resize', cols: size.cols, rows: size.rows }), c: 0 });
+    broadcast('\u0000' + JSON.stringify({ cmd: 'resize', cols: size.cols, rows: size.rows }));
   });
   session.pty.on('exit', function (e) {
     var code = (e && typeof e === 'object' && e.exitCode !== undefined) ? e.exitCode : e;
