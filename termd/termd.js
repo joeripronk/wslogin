@@ -686,7 +686,14 @@ function runSession(cols, rows) {
     fs.chmodSync(sock, 0o770);
   });
   server.on('error', function (e) { console.error('termd session: ' + e.message); process.exit(1); });
-  process.on('SIGTERM', function () { try { session.pty.kill(); } catch (e) {} cleanup(); });
+  // SIGTERM routes through cleanup (flush the buffer, unlink sock and meta);
+  // SIGINT must too: Ctrl-C on a foreground daemon, or a session teardown that
+  // sends SIGINT, was dying on Node's default handler, which skips cleanup, so
+  // the sock and meta stayed orphaned in the registry and the pending log
+  // buffer was dropped; both signals now run the same kill-and-cleanup path
+  var onSignal = function () { try { session.pty.kill(); } catch (e) {} cleanup(); };
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
 }
 
 // ---------------------------------------------------------------- client
