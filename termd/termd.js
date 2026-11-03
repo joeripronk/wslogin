@@ -690,8 +690,13 @@ function runSession(cols, rows) {
   // SIGINT must too: Ctrl-C on a foreground daemon, or a session teardown that
   // sends SIGINT, was dying on Node's default handler, which skips cleanup, so
   // the sock and meta stayed orphaned in the registry and the pending log
-  // buffer was dropped; both signals now run the same kill-and-cleanup path
-  var onSignal = function () { try { session.pty.kill(); } catch (e) {} cleanup(); };
+  // buffer was dropped; both signals now run the same kill path. The kill
+  // leaves the exit record to the pty-exit handler (c:3, then cleanup 200ms
+  // later): cleanup's process.exit is synchronous, so calling it straight
+  // after kill() exited the daemon before the exit event could ever append
+  // the c:3 record; cleanup() is the direct path only when kill() failed and
+  // no exit event will come
+  var onSignal = function () { try { session.pty.kill(); } catch (e) { cleanup(); } };
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
 }
