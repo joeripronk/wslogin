@@ -148,6 +148,68 @@ function validSize(cols, rows) {
   return Number.isInteger(cols) && Number.isInteger(rows) && cols >= 1 && cols <= 4000 && rows >= 1 && rows <= 1000;
 }
 
+// Per-connection output gate for the attach handshake. A snapshot is taken
+// from the asynchronous xterm model, while live pty chunks are broadcast
+// immediately, so a chunk arriving during the snapshot would otherwise reach
+// the client before the snapshot and be wiped by it (half a control sequence
+// on each side of the snapshot garbles the screen). hold() buffers frames
+// until release(), which sends the snapshot first and then the buffered
+// frames in arrival order: exactly-once, snapshot before newer output.
+function createSnapshotGate(send) {
+  var holding = false;
+  var backlog = [];
+  var generation = 0;
+  return {
+    // returns a token identifying this hold; release() with a stale token is
+    // ignored, so a duplicate attach cannot let an older barrier flush frames
+    // that a newer hold has already superseded
+    hold: function () { holding = true; backlog = []; return ++generation; },
+    deliver: function (data) {
+      if (holding) { backlog.push(data); return; }
+      send(data);
+    },
+    release: function (snapshot, token) {
+      if (token !== undefined && token !== generation) return;
+      holding = false;
+      if (snapshot !== undefined) send(snapshot);
+      var queued = backlog;
+      backlog = [];
+      for (var i = 0; i < queued.length; i++) send(queued[i]);
+    },
+    discard: function () { holding = false; backlog = []; generation++; }
+  };
+}
+
+// Tracks DEC private modes a client must turn back off when it detaches
+// (mouse reporting, bracketed paste) so the user's terminal is not left
+// interpreting escape sequences. The parser is stateful across chunks: a
+// mode sequence split between two websocket frames is still recognized.
+function createModeTracker() {
+  var active = Object.create(null);
+  var carry = '';
+  function track(s) {
+    s = carry + (typeof s === 'string' ? s : String(s));
+    carry = '';
+    var re = /\x1b\[\??(\d+(?:;\d+)*)([hl])/g, m;
+    while ((m = re.exec(s))) {
+      var on = m[2] === 'h';
+      var parts = m[1].split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var n = parseInt(parts[i], 10);
+        if (RESET_MODES[n]) active[n] = on;
+      }
+    }
+    // an unterminated CSI at the end of this chunk may complete in the next
+    // one; keep it (bounded) so the sequence is parsed once, whole
+    var i = s.lastIndexOf('\x1b');
+    if (i >= 0) {
+      var tail = s.slice(i);
+      if (tail.length <= 64 && /^\x1b(\[[0-9;?]*)?$/.test(tail)) carry = tail;
+    }
+  }
+  return { track: track, active: active };
+}
+
 // is this path termd itself? (the passwd shell field is the termd
 // binary, so $SHELL is termd when the daemon looks for the real shell)
 function isTermdPath(p) {
@@ -385,11 +447,16 @@ function runSession(cols, rows) {
 
   function broadcast(data) {
     for (const key in session.connections) {
-      try { session.connections[key].ws.send(data); } catch (e) {}
+      session.connections[key].gate.deliver(data);
     }
   }
 
   function sendSnapshot(conn) {
+    // Hold live frames from here on: the pty keeps producing while the
+    // snapshot waits for the model queue, and delivering those chunks before
+    // the snapshot would let the snapshot wipe them (and split a control
+    // sequence across the snapshot). release() sends the snapshot first.
+    var token = conn.gate.hold();
     // the connection may already be going away: a failed frame send here
     // must not stop the snapshot below
     try {
@@ -408,10 +475,16 @@ function runSession(cols, rows) {
       // replays the palette and fg/bg/cursor settings the live stream had set
       // a throw must not take the daemon down: this callback runs outside
       // any message-handler catch, and serializeSession reads private api
+      var frame;
       try {
-        if (conn.ws.readyState === 1) conn.ws.send('\u0001' + oscPreamble(osc) + serializeSession());
+        if (conn.ws.readyState === 1) frame = '\u0001' + oscPreamble(osc) + serializeSession();
       } catch (e) {
         console.error('termd: snapshot failed: ' + e.message);
+      }
+      try {
+        conn.gate.release(frame, token);
+      } catch (e) {
+        console.error('termd: snapshot flush failed: ' + e.message);
       }
     });
   }
@@ -434,6 +507,7 @@ function runSession(cols, rows) {
   function detachConn(conn) {
     delete session.connections[conn.index];
     if (session.owner === conn) session.owner = null;
+    conn.gate.discard();
     conn.session = null; conn.owner = false;
   }
 
@@ -561,7 +635,10 @@ function runSession(cols, rows) {
       ws.close();
       return;
     }
-    var conn = { ws: ws, index: ++nextIndex, session: null, owner: false, pending: '' };
+    var conn = { ws: ws, index: ++nextIndex, session: null, owner: false, pending: '',
+      gate: createSnapshotGate(function (data) {
+        try { if (ws.readyState === 1) ws.send(data); } catch (e) {}
+      }) };
     ws.on('message', function (raw) {
       try { onClient(conn, raw); } catch (e) { console.error('termd: client message failed: ' + e.message); }
     });
@@ -714,7 +791,7 @@ function pickSession(list, cb) {
 }
 
 var RESET_MODES = { 1000: 1, 1002: 1, 1003: 1, 1005: 1, 1006: 1, 1015: 1, 2004: 1 };
-var activeModes = Object.create(null);
+var clientModes = createModeTracker();
 
 var viewTerm = null, viewOffset = 0;
 
@@ -737,24 +814,12 @@ function viewScroll(delta) {
   renderView();
 }
 
-function trackModes(s) {
-  var re = /\x1b\[?(\d+(?:;\d+)*)[hl]/g, m;
-  while ((m = re.exec(s))) {
-    var on = m[2] === 'h';
-    var parts = m[1].split(';');
-    for (var i = 0; i < parts.length; i++) {
-      var n = parseInt(parts[i], 10);
-      if (RESET_MODES[n]) activeModes[n] = on;
-    }
-  }
-}
-
 function bridge(ws, view) {
   ws.on('message', function (raw) {
     var m = Buffer.from(raw).toString('utf8');
     if (m.charAt(0) === '\x01') {
       var out = m.slice(1);
-      trackModes(out);
+      clientModes.track(out);
       if (view) {
         viewTerm.write(out, function () { if (viewOffset > 0) renderView(); });
         if (viewOffset === 0) process.stdout.write(out);
@@ -776,7 +841,7 @@ function bridge(ws, view) {
       enterRaw(ws, view);
     } else if (j.cmd === 'b64') {
       var b = Buffer.from(j.data, 'base64');
-      trackModes(b.toString('utf8'));
+      clientModes.track(b.toString('utf8'));
       if (view) {
         viewTerm.write(b, function () { if (viewOffset > 0) renderView(); });
         if (viewOffset === 0) process.stdout.write(b);
@@ -830,7 +895,7 @@ function cleanup(ws) {
   try { process.stdin.setRawMode(false); } catch (e) {}
   process.stdin.pause();
   var off = '';
-  for (var n in activeModes) { if (activeModes[n]) off += '\x1b[?' + n + 'l'; }
+  for (var n in clientModes.active) { if (clientModes.active[n]) off += '\x1b[?' + n + 'l'; }
   if (off) process.stdout.write(off);
   try { ws.close(); } catch (e) {}
 }
@@ -1070,4 +1135,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { createWriteBuffer: createWriteBuffer, createOscState: createOscState, applyColorEvents: applyColorEvents, oscPreamble: oscPreamble };
+module.exports = { createWriteBuffer: createWriteBuffer, createOscState: createOscState, applyColorEvents: applyColorEvents, oscPreamble: oscPreamble, createSnapshotGate: createSnapshotGate, createModeTracker: createModeTracker };

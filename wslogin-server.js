@@ -627,18 +627,46 @@ function termd_reattach(username, sessioncookie, cols, rows, view, connection) {
 // buffer and complete the handshake.
 function termd_replay(username, sessioncookie, connection) {
   var session = sessions[username][sessioncookie];
-  var finish = function () {
-    while (connection.sendbuffer.length > 0) {
-      var buf = connection.sendbuffer.shift();
-      if (buf !== false) connection.sendUTF(buf);
-    }
+  var complete = function () {
+    // mark the connection live before sending, so a throw on a closed socket
+    // cannot leave it stuck paused
     connection.paused = false;
-    if (connection.shared || connection.viewonly) {
-      connection.sendUTF('\0' + JSON.stringify({cmd: "replaydone"}));
-    } else {
-      connection.sendUTF('\0' + JSON.stringify({cmd: "reconnected", viewid: session.viewid,
-        shareid: session.shareid, reconnect: session.reconnectid, personalized: personalizedLinks}));
+    try {
+      while (connection.sendbuffer.length > 0) {
+        var buf = connection.sendbuffer.shift();
+        if (buf !== false) connection.sendUTF(buf);
+      }
+      if (connection.shared || connection.viewonly) {
+        connection.sendUTF('\0' + JSON.stringify({cmd: "replaydone"}));
+      } else {
+        connection.sendUTF('\0' + JSON.stringify({cmd: "reconnected", viewid: session.viewid,
+          shareid: session.shareid, reconnect: session.reconnectid, personalized: personalizedLinks}));
+      }
+    } catch (e) {}
+  };
+  var finish = function () {
+    // the paused backlog overflowed while reconnecting: frames (possibly the
+    // leading snapshot or half a control sequence) were dropped, so the live
+    // patch can no longer be made consistent. Drop it and resync from a fresh
+    // snapshot; frames arriving during the fetch stay buffered and are
+    // drained after it.
+    if (connection.bufferOverflow) {
+      connection.bufferOverflow = false;
+      connection.sendbuffer = [];
+      if (session.termd) {
+        termd.termdSnapshot(username, session.termd, function (snap) {
+          if (snap) {
+            try {
+              connection.sendUTF('\0' + JSON.stringify({cmd: "resize", cols: snap.cols, rows: snap.rows}));
+              connection.sendUTF('\x01' + snap.serialized);
+            } catch (e) {}
+          }
+          complete();
+        });
+        return;
+      }
     }
+    complete();
   };
   // A viewer/sharer joins a session whose live link belongs to the owner:
   // the daemon snapshot only reaches the link, so fetch one for this
@@ -654,6 +682,8 @@ function termd_replay(username, sessioncookie, connection) {
           connection.sendUTF('\x01' + snap.serialized);
         } catch (e) {}
       }
+      // the fresh snapshot above supersedes any overflowed baseline
+      connection.bufferOverflow = false;
       finish();
     });
     return;
@@ -974,12 +1004,21 @@ function sendInfo(c,msg) {
 function peerLabel(connection) {
   return connection.peer || connection.ip || 'someone';
 }
-// cap per paused connection; a paused client that cannot keep up drops its
-// oldest buffered data instead of growing the buffer without limit
+// cap per paused connection; a paused client that cannot keep up must not
+// grow the buffer without limit. Dropping the oldest frame is not safe: the
+// first buffered frame is the terminal snapshot, and any later frame may be
+// half a control sequence, so the client would resume from a state that never
+// existed. Instead drop the backlog and flag an overflow; termd_replay then
+// resyncs from a fresh snapshot when the handshake completes, keeping the
+// client connected.
 var max_sendbuffer = configInt('max_sendbuffer', 2000);
 function bufferSend(conn, data) {
   if (conn.sendbuffer.length >= max_sendbuffer) {
-    conn.sendbuffer.shift();
+    conn.sendbuffer = [];
+    conn.bufferOverflow = true;
+    console.log('sendbuffer overflow for ' + (conn.username || '') + ' ' +
+      (conn.sessioncookie || '') + ', will resync from a fresh snapshot');
+    return;
   }
   conn.sendbuffer.push(data);
 }
