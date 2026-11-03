@@ -254,6 +254,13 @@ function applyRecord(terminal, record) {
         terminal.resize(command.cols, command.rows);
         return true;
       }
+      if (command.cmd == 'b64' && typeof command.data == 'string') {
+        // the live stream sends non-utf8 chunks as bytes (the utf8 coercion
+        // would corrupt them into U+FFFD), so they are recorded here; write
+        // the bytes, not a latin1 string xterm would re-encode as utf8
+        var bytes = Buffer.from(command.data, 'base64');
+        if (bytes.length) terminal.write(bytes);
+      }
     } catch (error) {}
   }
   return false;
@@ -1681,5 +1688,7 @@ function titleDescription(titles, lastTitle) {
 
 module.exports = {
   createPlayback: createPlayback,
-  serveStatic: serveStatic
+  serveStatic: serveStatic,
+  applyRecord: applyRecord,
+  flushTerminal: flushTerminal
 };

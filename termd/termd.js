@@ -371,6 +371,33 @@ function oscPreamble(state) {
   return out;
 }
 
+// node-pty 1.1.0 has no resize event: its resize() only records the size it
+// was given and the native binding has no SIGWINCH/TIOCGWINSZ watch, so a
+// child that resizes its own terminal (stty, resize, full-screen apps) never
+// notifies us. Poll the winsize of the master fd through the same tty_wrap
+// handle Node uses for its own terminals (the public getWindowSize() would
+// only report the cached construction-time size). The handle is built once
+// and kept alive for the pty's lifetime: a finalized wrapper would close the
+// fd under node-pty. Returns a stop() object; null when the platform gives
+// no way to read the size, in which case child-driven resizes stay invisible
+function createPtySizeWatcher(pty, onSize, intervalMs) {
+  var handle = null;
+  try {
+    handle = new (process.binding('tty_wrap').TTY)(pty.fd, true);
+  } catch (e) {
+    return null;
+  }
+  var out = [0, 0];
+  var timer = setInterval(function () {
+    out[0] = 0; out[1] = 0;
+    var err = handle.getWindowSize(out);
+    if (err) return;
+    if (out[0] > 0 && out[1] > 0) onSize({ cols: out[0], rows: out[1] });
+  }, intervalMs || 250);
+  if (timer.unref) timer.unref();
+  return { stop: function () { if (timer) { clearInterval(timer); timer = null; } } };
+}
+
 function runSession(cols, rows) {
   var pty = require('node-pty');
   var WebSocket = require('ws');
@@ -392,6 +419,7 @@ function runSession(cols, rows) {
     title: '', dying: false
   };
   var nextIndex = 0;
+  var sizeWatcher = null;
 
   var term = new Terminal({ allowProposedApi: true, cols: cols, rows: rows, scrollback: SCROLLBACK });
   var ser = new SerializeAddon();
@@ -512,6 +540,7 @@ function runSession(cols, rows) {
   }
 
   function cleanup() {
+    if (sizeWatcher) sizeWatcher.stop();
     // last chance for the buffer: the retry timer is unref'd, so exiting
     // with appends still failing would otherwise drop the queue silently
     // on a perfectly graceful exit, taking this session's c:3 record with it
@@ -541,13 +570,15 @@ function runSession(cols, rows) {
       broadcast('\x00' + JSON.stringify({ cmd: 'b64', data: b }));
     }
   });
-  session.pty.on('resize', function (size) {
-    // the shell can resize its own terminal (resize command, stty, full-screen
-    // apps); the model, the log and the other clients must follow the pty too,
-    // else future writes wrap at the old geometry, the log misses the size
-    // change, and a snapshot no longer matches what a client attached at the
-    // real size would see; the guards below also make the echo of our own
-    // applyResize's pty.resize call a no-op
+  // the shell can resize its own terminal (resize command, stty, full-screen
+  // apps); the model, the log and the other clients must follow the pty too,
+  // else future writes wrap at the old geometry, the log misses the size
+  // change, and a snapshot no longer matches what a client attached at the
+  // real size would see. node-pty never emits resize for that (see
+  // createPtySizeWatcher), so poll the pty instead, and do not call
+  // pty.resize in response: the size already changed, echoing it back would
+  // hand the shell a second SIGWINCH and a redundant redraw
+  sizeWatcher = createPtySizeWatcher(session.pty, function (size) {
     if (!validSize(size.cols, size.rows)) return;
     if (size.cols === session.cols && size.rows === session.rows) return;
     session.cols = size.cols; session.rows = size.rows;
@@ -556,6 +587,7 @@ function runSession(cols, rows) {
     broadcast('\u0000' + JSON.stringify({ cmd: 'resize', cols: size.cols, rows: size.rows }));
   });
   session.pty.on('exit', function (e) {
+    if (sizeWatcher) sizeWatcher.stop();
     var code = (e && typeof e === 'object' && e.exitCode !== undefined) ? e.exitCode : e;
     appendLog({ t: now(), d: code, c: 3 });
     broadcast('\x00' + JSON.stringify({ cmd: 'exit', id: id, status: code }));
@@ -1135,4 +1167,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { createWriteBuffer: createWriteBuffer, createOscState: createOscState, applyColorEvents: applyColorEvents, oscPreamble: oscPreamble, createSnapshotGate: createSnapshotGate, createModeTracker: createModeTracker };
+module.exports = { createWriteBuffer: createWriteBuffer, createOscState: createOscState, applyColorEvents: applyColorEvents, oscPreamble: oscPreamble, createSnapshotGate: createSnapshotGate, createModeTracker: createModeTracker, createPtySizeWatcher: createPtySizeWatcher };

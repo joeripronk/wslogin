@@ -1,6 +1,8 @@
 const assert = require('assert');
 const { Terminal } = require('@xterm/headless');
 const { SerializeAddon } = require('@xterm/addon-serialize');
+const pty = require('node-pty');
+const { createPtySizeWatcher } = require('./termd/termd.js');
 
 // when the shell resizes its own terminal the daemon must resize its model
 // at once: later prompts redraw with relative cursor moves, so at a stale
@@ -45,5 +47,27 @@ step(function () {
   // what the old handler left behind: at the stale width the redraw landed
   // on the wrong row, so the snapshot is already garbled
   assert.notEqual(tU.serialize(), tF.serialize());
-  console.log('test-termd-resize: all assertions passed');
 });
+// the model resize above is only worth something if the daemon learns about
+// the resize at all: node-pty 1.1.0 never emits resize, so the watcher has
+// to read the winsize the shell took for itself off the pty
+step(function () {
+  return new Promise(function (resolve, reject) {
+    var p = pty.spawn('/bin/sh', ['-c', 'sleep 0.2; stty rows 10 cols 40; sleep 0.8'],
+      { cols: 80, rows: 24, encoding: null });
+    var got = null;
+    var w = createPtySizeWatcher(p, function (size) { got = size; }, 50);
+    if (!w) { reject(new Error('no pty size watcher on this platform')); return; }
+    setTimeout(function () {
+      try {
+        assert.deepEqual(got, { cols: 40, rows: 10 });
+        w.stop();
+        p.kill();
+        console.log('test-termd-resize: all assertions passed');
+        resolve();
+      } catch (e) { reject(e); }
+    }, 700);
+  });
+});
+step(function () { process.exitCode = 0; });
+process.on('uncaughtException', function (e) { console.error(e); process.exit(1); });
