@@ -80,4 +80,23 @@ t.g.discard();
 t.g.deliver('after');
 assert.deepStrictEqual(t.sent, ['after']);
 
+// peek() reports the last held frame without consuming it, so sendSnapshot
+// can notice a resize that landed during the hold and send its geometry in
+// the handshake before the snapshot; the peeked frame is still flushed after
+t = gate();
+t.g.hold();
+t.g.deliver('live');
+assert.strictEqual(t.g.peek(), 'live');
+assert.strictEqual(t.g.peek(), 'live', 'peek does not consume');
+t.g.deliver('\x00{"cmd":"resize","cols":40,"rows":10}');
+assert.strictEqual(t.g.peek(), '\x00{"cmd":"resize","cols":40,"rows":10}');
+t.g.release('SNAP3');
+assert.deepStrictEqual(t.sent, ['SNAP3', 'live', '\x00{"cmd":"resize","cols":40,"rows":10}']);
+
+// an empty backlog peeks as null
+t = gate();
+t.g.hold();
+assert.strictEqual(t.g.peek(), null);
+t.g.discard();
+
 console.log('test-termd-snapshot: ok');

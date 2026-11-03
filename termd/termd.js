@@ -176,6 +176,9 @@ function createSnapshotGate(send) {
       backlog = [];
       for (var i = 0; i < queued.length; i++) send(queued[i]);
     },
+    // the last frame the hold is still sitting on, without consuming it;
+    // sendSnapshot uses it to notice a resize that landed during the hold
+    peek: function () { return backlog.length ? backlog[backlog.length - 1] : null; },
     discard: function () { holding = false; backlog = []; generation++; }
   };
 }
@@ -485,11 +488,23 @@ function runSession(cols, rows) {
     // the snapshot would let the snapshot wipe them (and split a control
     // sequence across the snapshot). release() sends the snapshot first.
     var token = conn.gate.hold();
+    // a resize that lands during the hold is already baked into the snapshot
+    // (the model resizes at once) but would only reach this client after it;
+    // use its geometry for the handshake so the client sees the resize before
+    // the repaint, the queued frame is then simply resent after the snapshot
+    var pending = conn.gate.peek();
+    var size = { cols: session.cols, rows: session.rows };
+    if (pending && pending.charAt(0) === '\x00') {
+      try {
+        var pm = JSON.parse(pending.slice(1));
+        if (pm && pm.cmd === 'resize' && validSize(pm.cols, pm.rows)) size = { cols: pm.cols, rows: pm.rows };
+      } catch (e) {}
+    }
     // the connection may already be going away: a failed frame send here
     // must not stop the snapshot below
     try {
-      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'attached', id: id, cols: session.cols, rows: session.rows }));
-      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'resize', cols: session.cols, rows: session.rows }));
+      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'attached', id: id, cols: size.cols, rows: size.rows }));
+      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'resize', cols: size.cols, rows: size.rows }));
     } catch (e) {}
     // term.write is async and the write queue can still hold the last pty
     // chunks: their bytes are already broadcast, so they will never reach
