@@ -124,16 +124,19 @@ function sessionEntries(value, passphrases) {
     var user = null;
     var pw = null;
     var keys = Object.keys(entries);
-    for (var k = 0; k < keys.length; k++) {
-      var key = keys[k];
-      var value = entries[key];
-      if (/(-user|user)$/.test(key) && !/-user$/.test(value) && !user) {
-        user = value;
+    // the value guard only disambiguates between multiple candidates: a
+    // legitimate username may itself end in -user (or a password in -pw),
+    // and rejecting a lone such match outright would disable sso login
+    function pickCandidate(candidates, guard) {
+      if (candidates.length === 0) return null;
+      if (candidates.length > 1) {
+        candidates = candidates.filter(function (key) { return !guard.test(entries[key]); });
+        if (candidates.length === 0) return null;
       }
-      if (/(-pw|pw)$/.test(key) && !/-pw$/.test(value) && !pw) {
-        pw = value;
-      }
+      return entries[candidates[0]];
     }
+    user = pickCandidate(keys.filter(function (key) { return /(-user|user)$/.test(key); }), /-user$/);
+    pw = pickCandidate(keys.filter(function (key) { return /(-pw|pw)$/.test(key); }), /-pw$/);
     if (!user) return null;
     entries.user = user;
     entries.pw = pw;

@@ -27,7 +27,9 @@ awk '
     }
   }
   tolower($1) == "sessioncryptopassphrase" {
-    pass = $2
+    pass = $0
+    sub(/^[^ \t]+[ \t]+/, "", pass)
+    sub(/[ \t]+$/, "", pass)
     gsub(/"/, "", pass)
     if (pass != "" && substr(pass, 1, 5) != "exec:") {
       print "passphrase=" pass
