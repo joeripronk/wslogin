@@ -4,6 +4,7 @@ set -euo pipefail
 APP_DIR="${APP_DIR:-/opt/wslogin}"
 SERVICE="${SERVICE:-wslogin}"
 RUN_USER="${RUN_USER:-wslogin}"
+CONFIG_FILE="${CONFIG_FILE:-/etc/wslogin/config.ini}"
 SCRIPT_PATH="$(readlink -f "$0")"
 SOURCE_DIR="$(dirname "$SCRIPT_PATH")"
 
@@ -16,7 +17,7 @@ if [[ ! -d "$SOURCE_DIR/.git" ]]; then
   exit 1
 fi
 
-for cmd in rsync npm; do
+for cmd in rsync npm node; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "error: $cmd is required" >&2
     exit 1
@@ -130,31 +131,61 @@ if [[ ! -e /etc/pam.d/wslogin ]]; then
   cp "$APP_DIR/wslogin.pam.example" /etc/pam.d/wslogin
 fi
 
-if systemctl cat "${SERVICE}.service" >/dev/null 2>&1; then
-  # Node 22's libuv io_uring backend deadlocks spawnSync on kernel >= 7
-  # (the event loop freezes on a zombie child), which hangs session
-  # creation; disable io_uring for the server via a drop-in.
-  DROPIN_DIR="/etc/systemd/system/${SERVICE}.service.d"
-  if [[ ! -e "$DROPIN_DIR/io_uring.conf" ]]; then
-    echo "Installing $DROPIN_DIR/io_uring.conf (UV_USE_IO_URING=0)"
-    mkdir -p "$DROPIN_DIR"
-    printf '[Service]\nEnvironment=UV_USE_IO_URING=0\n' > "$DROPIN_DIR/io_uring.conf"
-  fi
-  # The detached server (process.title=wslogin, ppid=1) survives a unit
-  # restart and would keep holding the port, failing the new instance with
-  # EADDRINUSE. Kill leftovers of the unit first.
-  LEFTOVER_PIDS="$(pgrep -x wslogin || true)"
-  if [[ -n "$LEFTOVER_PIDS" ]]; then
-    echo "Stopping leftover ${SERVICE} server processes: $(echo "$LEFTOVER_PIDS" | tr '\n' ' ')"
-    kill $LEFTOVER_PIDS 2>/dev/null || true
-    sleep 1
-  fi
-  echo "Restarting ${SERVICE}.service"
-  systemctl daemon-reload
-  systemctl restart "${SERVICE}.service"
-  systemctl --no-pager --lines=0 status "${SERVICE}.service"
-else
-  echo "warning: ${SERVICE}.service is not installed; not restarting" >&2
+NODE_BIN="$(command -v node)"
+
+echo "Installing systemd service ${SERVICE}.service"
+cat > "/etc/systemd/system/${SERVICE}.service" <<UNIT
+[Unit]
+Description=wslogin terminal session server
+Documentation=file://$APP_DIR/config.example.ini
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# The server runs as root and hands over to the session user through sudo,
+# detached with setsid (ppid=1), so no root-owned sudo parent stays in the
+# process list. Type=forking keeps systemd tracking that detached daemon as
+# the main process: no PIDFile is written, so systemd guesses it from the
+# unit cgroup (the handover must stay inside the service, which it does).
+Type=forking
+WorkingDirectory=$APP_DIR
+Environment=WSLOGIN_CONFIG=$CONFIG_FILE
+Environment=NODE_ENV=production
+ExecStart=$NODE_BIN $APP_DIR/wslogin-server.js
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 0644 "/etc/systemd/system/${SERVICE}.service"
+
+# Node 22's libuv io_uring backend deadlocks spawnSync on kernel >= 7
+# (the event loop freezes on a zombie child), which hangs session
+# creation; disable io_uring for the server via a drop-in. The handover
+# in wslogin-server.js re-passes this variable through sudo.
+DROPIN_DIR="/etc/systemd/system/${SERVICE}.service.d"
+if [[ ! -e "$DROPIN_DIR/io_uring.conf" ]]; then
+  echo "Installing $DROPIN_DIR/io_uring.conf (UV_USE_IO_URING=0)"
+  mkdir -p "$DROPIN_DIR"
+  printf '[Service]\nEnvironment=UV_USE_IO_URING=0\n' > "$DROPIN_DIR/io_uring.conf"
 fi
+
+# Daemons started before this unit (or outside systemd) survived unit
+# restarts and kept holding the port, failing the new instance with
+# EADDRINUSE. Kill leftovers before the first tracked start.
+LEFTOVER_PIDS="$(pgrep -x wslogin || true)"
+if [[ -n "$LEFTOVER_PIDS" ]]; then
+  echo "Stopping leftover ${SERVICE} server processes: $(echo "$LEFTOVER_PIDS" | tr '\n' ' ')"
+  kill $LEFTOVER_PIDS 2>/dev/null || true
+  sleep 1
+fi
+
+echo "Restarting ${SERVICE}.service"
+systemctl daemon-reload
+systemctl enable "${SERVICE}.service" >/dev/null 2>&1 || true
+systemctl restart "${SERVICE}.service"
+systemctl --no-pager --lines=0 status "${SERVICE}.service"
 
 echo "Deployment complete"
