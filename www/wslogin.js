@@ -9,6 +9,11 @@ var snackhidetimeout=false;
 var middle_button_helper= getOS()!='Linux'
 
 window.onhashchange = function () { authenticated=false;location.reload();};
+function htmltext(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+// values interpolated into an onclick attribute: & and " must not end the
+// attribute, and a quote inside the JS string literal needs a js escape
+// (html entities would be decoded back before the js is compiled)
+function jsattr(s){return String(s).replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/'/g,"\\'");}
 var menudiv=document.getElementById('fullmenu');
 function getOS() {
   var userAgent = window.navigator.userAgent,
@@ -35,7 +40,7 @@ function getOS() {
 
 
 function copyToClipboard(text) {
-  showsnack("copied "+text+" to the clipboard");
+  showsnack("copied "+htmltext(text)+" to the clipboard");
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).catch(function() { legacyCopy(text); });
     return true;
@@ -68,8 +73,8 @@ function updatemenu() {
   text="<ul>";
   //  if (viewid) text+="<li><a href='"+window.location.href+"#view="+viewid+"' target=_new>viewonly link</a></li>";
   //  if (shareid) text+="<li><a href='"+window.location.href+"#share="+shareid+"' target=_new>shared link</a></li>";
-  if (viewid) text+="<li><div onclick=\"copyToClipboard('"+ window.location.href+"#view="+viewid+"')\">copy viewonly link</div></li>";
-  if (shareid) text+="<li><div onclick=\"copyToClipboard('"+ window.location.href+"#share="+shareid+"')\">copy shared link</div></li>";
+  if (viewid) text+="<li><div onclick=\"copyToClipboard('"+ jsattr(window.location.href+"#view="+viewid)+"')\">copy viewonly link</div></li>";
+  if (shareid) text+="<li><div onclick=\"copyToClipboard('"+ jsattr(window.location.href+"#share="+shareid)+"')\">copy shared link</div></li>";
   var personalAttr = personalized ? "onclick=\"createPersonalLink('view')\"" : "class=disabled";
   var personalShareAttr = personalized ? "onclick=\"createPersonalLink('share')\"" : "class=disabled";
   if (viewid) text+="<li><div "+personalAttr+">personalized viewonly link</div></li>";
@@ -264,7 +269,7 @@ window.addEventListener(
     }
     if (e.which==2 && authenticated && middle_button_helper && socket && socket.readyState==1) {
       navigator.clipboard.readText().then(text => {
-        showsnack("Pasted:<div align=left><pre>"+text+"</pre></div>");
+        showsnack("Pasted:<div align=left><pre>"+htmltext(text)+"</pre></div>");
         if (socket && socket.readyState==1) socket.send('\1'+text.replaceAll("\r\n","\r").replaceAll("\n","\r"));
         return false;
       })
