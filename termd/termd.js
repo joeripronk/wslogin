@@ -488,24 +488,6 @@ function runSession(cols, rows) {
     // the snapshot would let the snapshot wipe them (and split a control
     // sequence across the snapshot). release() sends the snapshot first.
     var token = conn.gate.hold();
-    // a resize that lands during the hold is already baked into the snapshot
-    // (the model resizes at once) but would only reach this client after it;
-    // use its geometry for the handshake so the client sees the resize before
-    // the repaint, the queued frame is then simply resent after the snapshot
-    var pending = conn.gate.peek();
-    var size = { cols: session.cols, rows: session.rows };
-    if (pending && pending.charAt(0) === '\x00') {
-      try {
-        var pm = JSON.parse(pending.slice(1));
-        if (pm && pm.cmd === 'resize' && validSize(pm.cols, pm.rows)) size = { cols: pm.cols, rows: pm.rows };
-      } catch (e) {}
-    }
-    // the connection may already be going away: a failed frame send here
-    // must not stop the snapshot below
-    try {
-      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'attached', id: id, cols: size.cols, rows: size.rows }));
-      conn.ws.send('\u0000' + JSON.stringify({ cmd: 'resize', cols: size.cols, rows: size.rows }));
-    } catch (e) {}
     // term.write is async and the write queue can still hold the last pty
     // chunks: their bytes are already broadcast, so they will never reach
     // this new client again and a snapshot taken before the queue drains
@@ -514,6 +496,24 @@ function runSession(cols, rows) {
     // queue in write order), so it is the barrier: serialize there, when
     // the model matches everything already broadcast.
     term.write('', function () {
+      // a resize that landed during the hold is already baked into the
+      // snapshot (the model resizes at once); use its geometry for the
+      // handshake so the client sees the resize before the repaint, the
+      // queued frame is then simply resent after the snapshot
+      var size = { cols: session.cols, rows: session.rows };
+      var pending = conn.gate.peek();
+      if (pending && pending.charAt(0) === '\x00') {
+        try {
+          var pm = JSON.parse(pending.slice(1));
+          if (pm && pm.cmd === 'resize' && validSize(pm.cols, pm.rows)) size = { cols: pm.cols, rows: pm.rows };
+        } catch (e) {}
+      }
+      // the connection may already be going away: a failed frame send here
+      // must not stop the snapshot below
+      try {
+        conn.ws.send('\u0000' + JSON.stringify({ cmd: 'attached', id: id, cols: size.cols, rows: size.rows }));
+        conn.ws.send('\u0000' + JSON.stringify({ cmd: 'resize', cols: size.cols, rows: size.rows }));
+      } catch (e) {}
       // serialize() does not carry any OSC colour state, so the preamble
       // replays the palette and fg/bg/cursor settings the live stream had set
       // a throw must not take the daemon down: this callback runs outside

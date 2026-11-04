@@ -165,6 +165,11 @@ function termdSnapshot(username, id, cb) {
   };
   var timer = setTimeout(finish, 2000);
   ws.on('open', function () { ws.send('\x00' + JSON.stringify({ cmd: 'attach', id: id, view: true })); });
+  var settleOn = function () {
+    if (!snap) return;
+    if (settle) clearTimeout(settle);
+    settle = setTimeout(function () { clearTimeout(timer); finish(); }, 250);
+  };
   ws.on('message', function (raw) {
     var m = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
     var kind = String.fromCharCode(m[0]);
@@ -178,6 +183,20 @@ function termdSnapshot(username, id, cb) {
     try {
       var j = JSON.parse(body);
       if (j.cmd === 'attached') { cols = j.cols; rows = j.rows; }
+      else if (j.cmd === 'resize' && snap) {
+        // a live resize landing during the settle window is already baked
+        // into the collected snapshot, so the geometry must follow it
+        cols = j.cols; rows = j.rows;
+        settleOn();
+      } else if (j.cmd === 'b64' && snap) {
+        // binary output landing after the snapshot cannot be embedded in
+        // this collector's string contract (the browser picker writes the
+        // string as utf8, which would corrupt the bytes); the daemon's
+        // serialize already carries everything the model saw up to the
+        // snapshot, so the thumbnail stays best-effort: only the settle
+        // window extends, the bytes themselves are not appended
+        settleOn();
+      }
     } catch (e) {}
   });
   ws.on('error', function () { clearTimeout(timer); finish(); });
@@ -215,6 +234,11 @@ function termdLink(username, id, view) {
     if (j.cmd === 'resize') {
       link.cols = j.cols; link.rows = j.rows;
       link.emit('resize');
+    } else if (j.cmd === 'b64') {
+      // the daemon sends this for every non-utf8 pty chunk; decode it back to
+      // the raw bytes so wire_session's utf8 check routes it to the b64
+      // channel and binary output reaches the browser like in cli mode
+      link.emit('data', Buffer.from(j.data, 'base64'));
     } else if (j.cmd === 'exit') {
       link.exitCode = j.status;
       link.emit('exit', j.status);

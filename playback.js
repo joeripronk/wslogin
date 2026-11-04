@@ -171,21 +171,34 @@ async function thumbnailScreen(checkpoint) {
 function termdLiveSnapshot(sockPath, cb) {
   var ws;
   try { ws = new WebSocket('ws+unix://' + sockPath); } catch (e) { cb(null); return; }
-  var snap = '';
+  // frame segments kept as bytes: the b64 channel's chunks cannot live in a
+  // utf8 string without being corrupted, and the consumer writes Buffers
+  var snap = [];
   var cols = 80, rows = 24;
   var done = false;
   var settle = null;
+  var settleOn = function () {
+    // only frames landing after the snapshot keep the window open; a settle
+    // started before the first snapshot frame could finish without one
+    if (!snap.length) return;
+    if (settle) clearTimeout(settle);
+    settle = setTimeout(function () { clearTimeout(timer); finish(); }, 250);
+  };
   var finish = function () {
     if (done) return;
     done = true;
     if (settle) clearTimeout(settle);
     try { ws.close(); } catch (e) {}
-    if (!snap) { cb(null); return; }
+    if (!snap.length) { cb(null); return; }
+    var buf = Buffer.concat(snap);
     var title = '';
     var re = /\x1b\][012];([^\x07]*?)(?:\x07|\x1b\\)/g;
     var m;
-    while ((m = re.exec(snap))) title = m[1];
-    cb({ serialized: snap, cols: cols, rows: rows, title: title,
+    // scan on the byte view (latin1) so the pattern works on bytes; the
+    // title itself is utf8 text in the stream, so re-encode what was matched
+    while ((m = re.exec(buf.toString('latin1')))) title = m[1];
+    if (title) title = Buffer.from(title, 'latin1').toString('utf8');
+    cb({ serialized: buf, cols: cols, rows: rows, title: title,
       t: Math.floor(Date.now() / 1000) });
   };
   var timer = setTimeout(finish, 2500);
@@ -193,16 +206,21 @@ function termdLiveSnapshot(sockPath, cb) {
   ws.on('message', function (raw) {
     var m = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
     var kind = String.fromCharCode(m[0]);
-    var body = m.slice(1).toString('utf8');
     if (kind === '\x01') {
-      snap += body;
-      if (settle) clearTimeout(settle);
-      settle = setTimeout(function () { clearTimeout(timer); finish(); }, 250);
+      snap.push(m.slice(1));
+      settleOn();
       return;
     }
+    var body = m.slice(1).toString('utf8');
     try {
       var j = JSON.parse(body);
       if (j.cmd === 'attached') { cols = j.cols; rows = j.rows; }
+      else if (j.cmd === 'resize') { cols = j.cols; rows = j.rows; settleOn(); }
+      else if (j.cmd === 'b64') {
+        // live binary output landing during the settle window: keep the
+        // bytes so the snapshot does not silently miss it
+        if (snap.length) { snap.push(Buffer.from(j.data, 'base64')); settleOn(); }
+      }
     } catch (e) {}
   });
   ws.on('error', function () { clearTimeout(timer); finish(); });
@@ -1690,5 +1708,6 @@ module.exports = {
   createPlayback: createPlayback,
   serveStatic: serveStatic,
   applyRecord: applyRecord,
-  flushTerminal: flushTerminal
+  flushTerminal: flushTerminal,
+  termdLiveSnapshot: termdLiveSnapshot
 };
