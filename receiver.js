@@ -888,6 +888,30 @@ function sha256hex(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
+// Rolling SHA-256 state per stored file. Appending a tail only hashes the new
+// bytes: the append seeds its hash from the live state of the stored prefix
+// instead of re-hashing it. A state is only trusted while the stored size
+// matches it; renames, deletes and content changes drop the state and the file
+// is hashed in full once to rebuild it.
+var HASH_STATE_MAX = 10000;
+var hashStates = new Map(); // stored file path -> {hash, hashed}
+
+function rememberHashState(file, hash, hashed) {
+  if (!hashStates.has(file) && hashStates.size >= HASH_STATE_MAX) {
+    hashStates.delete(hashStates.keys().next().value);
+  }
+  hashStates.set(file, {hash: hash, hashed: hashed});
+}
+
+function liveHashState(file, hashed) {
+  var state = hashStates.get(file);
+  return state && state.hashed === hashed ? state : null;
+}
+
+function forgetHashState(file) {
+  hashStates.delete(file);
+}
+
 function safeEqualHex(a, b) {
   if (typeof a != 'string' || typeof b != 'string' || a.length != b.length) {
     return false;
@@ -1022,6 +1046,7 @@ function clearMetaAt(paths) {
 function removeStoredAt(paths) {
   try { fs.rmSync(paths.file, {force: true}); } catch (error) {}
   clearMetaAt(paths);
+  forgetHashState(paths.file);
 }
 
 // Looks up the stored copy of a session in both layouts. The returned paths
@@ -1053,6 +1078,7 @@ function findStored(meta) {
         if (fs.existsSync(archive.file)) {
           fs.renameSync(archive.file, active.file);
         }
+        forgetHashState(archive.file);
         saveMetaAt(active, archiveMeta);
         clearMetaAt(archive);
         console.log('moved active snapshot ' + archive.file + ' to '
@@ -1079,6 +1105,7 @@ function markCorrupt(paths) {
   }
   fs.renameSync(paths.file, target);
   clearMetaAt(paths);
+  forgetHashState(paths.file);
   console.log('moved corrupt ' + paths.file + ' to ' + target);
 }
 
@@ -1252,6 +1279,11 @@ function handleAnnounce(conn, message) {
       && found.stored.size === stream.offset;
     if (append) {
       stream.mode = 'append';
+      var live = liveHashState(paths.file, found.stored.size);
+      if (live) {
+        stream.hash = live.hash.copy();
+        stream.hashSeeded = true;
+      }
       if (!verbose) {
         debugLog('state for ' + message.hostname + '/' + message.username + '/'
           + message.session + ': append at ' + found.stored.size + ' bytes');
@@ -1286,7 +1318,9 @@ function openTemp(stream) {
   stream.fd = fs.openSync(stream.tmpPath, 'w');
   // An append continues the stored prefix: copy it into the temporary file and
   // hash it, so the appended tail forms the complete file that is verified
-  // against the announced sha256. The prefix is streamed to keep memory flat.
+  // against the announced sha256. When the prefix has a rolling hash state,
+  // the stream hash was seeded from it and the copy does not hash again. The
+  // prefix is streamed to keep memory flat.
   if (stream.mode == 'append') {
     var inFd = fs.openSync(stream.paths.file, 'r');
     try {
@@ -1294,7 +1328,7 @@ function openTemp(stream) {
       var read;
       while ((read = fs.readSync(inFd, buffer, 0, buffer.length, null)) > 0) {
         fs.writeSync(stream.fd, buffer, 0, read);
-        stream.hash.update(buffer.subarray(0, read));
+        if (!stream.hashSeeded) stream.hash.update(buffer.subarray(0, read));
         stream.received += read;
       }
     } catch (error) {
@@ -1323,6 +1357,7 @@ function handleData(conn, stream, data) {
 }
 
 function handleEnd(conn, stream) {
+  var fullState = stream.hash.copy();
   var digest = stream.hash.digest('hex');
   var append = stream.mode == 'append';
   // A full-mode tail we could not append (pointer not honored), or an append
@@ -1374,6 +1409,7 @@ function handleEnd(conn, stream) {
       finished: stream.meta.finished === true,
       time: Date.now() / 1000
     });
+    rememberHashState(paths.file, fullState, stream.meta.size);
     if (stream.meta.finished === true) {
       var active = activePaths(stream.meta);
       if (active.file !== paths.file) {
@@ -1546,8 +1582,10 @@ function archiveDeletedCopy(stored, paths) {
   if (archive.file !== paths.file) {
     fs.mkdirSync(archive.dir, {recursive: true});
     fs.renameSync(paths.file, archive.file);
+    forgetHashState(paths.file);
   }
   var final = appendDeletedTailer(archive.file);
+  forgetHashState(archive.file);
   saveMetaAt(archive, {
     hostname: meta.hostname,
     username: meta.username,
@@ -1610,6 +1648,7 @@ function pruneActiveCopies(hostname, keys, mode) {
       try {
         if (!fs.existsSync(file)) {
           clearMetaAt(paths);
+          forgetHashState(file);
           continue;
         }
         if (archiveDeletedCopy(stored, paths)) {
@@ -1654,8 +1693,10 @@ function handlePrune(conn, message) {
   }
   if (message.type == 'gone') {
     var removed = pruneActiveCopies(message.hostname, keys, 'delete');
-    console.log('prune gone from ' + message.hostname + ': '
-      + removed + ' active copy/copies archived as deleted');
+    var line = 'prune gone from ' + message.hostname + ': '
+      + removed + ' active copy/copies archived as deleted';
+    if (removed > 0) console.log(line);
+    else debugLog(line);
     return;
   }
   if (conn.listHost !== message.hostname) {
@@ -1674,12 +1715,14 @@ function handlePrune(conn, message) {
   conn.listHost = null;
   conn.listKeys = null;
   if (keys.size === 0) {
-    console.log('prune list from ' + message.hostname + ': empty list, nothing pruned');
+    debugLog('prune list from ' + message.hostname + ': empty list, nothing pruned');
     return;
   }
   var archived = pruneActiveCopies(message.hostname, keys, 'keep');
-  console.log('prune list from ' + message.hostname + ': '
-    + archived + ' active copy/copies archived as deleted');
+  var line = 'prune list from ' + message.hostname + ': '
+    + archived + ' active copy/copies archived as deleted';
+  if (archived > 0) console.log(line);
+  else debugLog(line);
 }
 
 function handleText(conn, raw) {

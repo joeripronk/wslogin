@@ -47,19 +47,24 @@ function websocketUrl(url) {
   return target;
 }
 
-// Hashes a snapshot of the file. Active logs keep growing while they are read,
-// so the size is fixed up front and only those bytes are hashed. The uploaded
-// snapshot is therefore always a consistent prefix of the log.
-async function hashFileStream(file) {
-  var stat = await fs.promises.stat(file);
-  var size = stat.size;
-  var hash = crypto.createHash('sha256');
+var MAX_HASH_STATES = 10000;
+
+function rememberHashState(states, file, hash, size, mtimeMs) {
+  if (!states) return;
+  if (!states.has(file) && states.size >= MAX_HASH_STATES) {
+    states.delete(states.keys().next().value);
+  }
+  states.set(file, {hash: hash, size: size, mtimeMs: mtimeMs});
+}
+
+async function hashFileRange(file, start, size, hash) {
+  var target = size - start;
   var read = 0;
-  if (size > 0) {
-    var stream = fs.createReadStream(file, {start: 0, end: size - 1});
+  if (target > 0) {
+    var stream = fs.createReadStream(file, {start: start, end: size - 1});
     await new Promise(function(resolve, reject) {
       stream.on('data', function(chunk) {
-        var remaining = size - read;
+        var remaining = target - read;
         if (chunk.length > remaining) chunk = chunk.subarray(0, remaining);
         if (chunk.length > 0) {
           hash.update(chunk);
@@ -70,7 +75,29 @@ async function hashFileStream(file) {
       stream.on('end', resolve);
     });
   }
-  return {size: read, sha256: hash.digest('hex')};
+  return read;
+}
+
+// Hashes a snapshot of the file. Active logs keep growing while they are read,
+// so the size is fixed up front and only those bytes are hashed. The uploaded
+// snapshot is therefore always a consistent prefix of the log. A rolling hash
+// state per file keeps the hot path cheap: pure growth only hashes the new
+// bytes; a shrink or a same-size change invalidates the state and the whole
+// file is hashed again, so a rewrite is still detected.
+async function hashFileStream(file, states) {
+  var stat = await fs.promises.stat(file);
+  var state = states ? states.get(file) : null;
+  var hash;
+  if (state && stat.size >= state.size
+      && (stat.size > state.size || state.mtimeMs === stat.mtimeMs)) {
+    hash = state.hash;
+    await hashFileRange(file, state.size, stat.size, hash);
+  } else {
+    hash = crypto.createHash('sha256');
+    await hashFileRange(file, 0, stat.size, hash);
+  }
+  rememberHashState(states, file, hash, stat.size, stat.mtimeMs);
+  return {size: stat.size, sha256: hash.copy().digest('hex')};
 }
 
 // Session logs are JSON lines; the first record's timestamp is the start time.
@@ -750,6 +777,7 @@ function createUploader(config, options) {
     stopped: false,
     queue: [],
     uploaded: new Map(),
+    hashStates: new Map(),
     idleWaiters: []
   };
 
@@ -783,7 +811,7 @@ function createUploader(config, options) {
     try {
       var info;
       try {
-        info = await hashFileStream(job.file);
+        info = await hashFileStream(job.file, state.hashStates);
       } catch (error) {
         if (error.code == 'ENOENT') {
           debugLog('skipping missing ' + job.file);
@@ -984,6 +1012,7 @@ async function run(config, options) {
       // After a reconnect the receiver's state is unknown again: drop the
       // local scan cache and rescan so every present log is re-announced.
       seen.clear();
+      forceList = true;
       requestScan(0);
     }
   });
@@ -1003,6 +1032,8 @@ async function run(config, options) {
   var busy = new Set();
   var pending = new Map();
   var lastPresent = null;
+  var lastSentList = null;
+  var forceList = false;
   var lastActiveScheduled = new Map();
   var retryTimers = new Map();
   var stopping = false;
@@ -1154,6 +1185,18 @@ async function run(config, options) {
         });
       }
       lastPresent = presentSessions;
+      // The list only needs sending when the session set changed since the
+      // last one, or after a reconnect when the receiver's state is unknown.
+      // A chatty session must not turn every scan into a full receiver prune.
+      var keys = new Set(presentSessions.keys());
+      var listChanged = forceList || !lastSentList || keys.size !== lastSentList.size;
+      if (!listChanged) {
+        keys.forEach(function(key) {
+          if (!lastSentList.has(key)) listChanged = true;
+        });
+      }
+      if (!listChanged) return;
+      lastSentList = keys;
       var list = [];
       presentSessions.forEach(function(sess) { list.push(sess); });
       uploader.send_list(list);
