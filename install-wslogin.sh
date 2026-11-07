@@ -121,6 +121,104 @@ if [[ -r "${AUTH_CONF:-/etc/apache2/auth.conf}" ]]; then
   AUTH_INI="${AUTH_INI:-/etc/wslogin/auth.ini}" "$APP_DIR/sync-auth-conf.sh"
 fi
 
+# ini_value <section> <key>: read a value from $CONFIG_FILE. An empty
+# section selects the top-level keys before the first [section] header.
+ini_value() {
+  awk -v section="$1" -v key="$2" '
+    BEGIN { active = (section == "") }
+    /^[[:space:]]*[#;]/ { next }
+    /^[[:space:]]*\[/ {
+      name = $0
+      sub(/^[[:space:]]*\[/, "", name)
+      sub(/\].*$/, "", name)
+      active = (section != "" && name == section)
+      next
+    }
+    active {
+      eq = index($0, "=")
+      if (eq == 0) next
+      k = substr($0, 1, eq - 1)
+      sub(/^[[:space:]]*/, "", k)
+      sub(/[[:space:]]*$/, "", k)
+      if (k != key) next
+      v = substr($0, eq + 1)
+      sub(/^[[:space:]]*/, "", v)
+      sub(/[[:space:]]*$/, "", v)
+      gsub(/^"|"$/, "", v)
+      print v
+      exit
+    }' "$CONFIG_FILE"
+}
+
+# Local-session cookie dir. The root start path created this (mode 1777)
+# before dropping privileges; systemd now starts the daemon directly as
+# $RUN_USER, so create/normalize it here or cookie logins silently fall
+# back to password auth. Relative paths are resolved against $APP_DIR,
+# matching the unit's WorkingDirectory.
+COOKIE_DIR=""
+if [[ -r "$CONFIG_FILE" ]]; then
+  COOKIE_DIR="$(ini_value "" cookie_dir)"
+fi
+if [[ -n "$COOKIE_DIR" ]]; then
+  case "$COOKIE_DIR" in
+    /*) ;;
+    *) COOKIE_DIR="$APP_DIR/$COOKIE_DIR" ;;
+  esac
+  echo "Preparing cookie dir $COOKIE_DIR"
+  mkdir -p "$COOKIE_DIR"
+  chown "$RUN_USER":"$RUN_GROUP" "$COOKIE_DIR"
+  # cookie files are written by the session users, not the service user
+  chmod 1777 "$COOKIE_DIR"
+fi
+
+# The unit now starts the daemon directly as $RUN_USER (no root phase), so
+# the config and any explicitly configured TLS key/cert must be readable by
+# that user. Warn instead of changing permissions on admin-managed files.
+service_can_read() {
+  local file="$1"
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$RUN_USER" -- test -r "$file"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$RUN_USER" -- test -r "$file"
+  else
+    return 0
+  fi
+}
+readable_hint() {
+  echo "  fix: chgrp '$RUN_GROUP' '$1' && chmod 640 '$1'" >&2
+}
+if ! service_can_read "$CONFIG_FILE"; then
+  echo "warning: $RUN_USER cannot read $CONFIG_FILE; the service will fail at startup" >&2
+  readable_hint "$CONFIG_FILE"
+fi
+https_active="$(ini_value https active)"
+if [[ -z "$https_active" ]]; then
+  https_active="$(ini_value https enabled)"
+fi
+if [[ -z "$https_active" ]]; then
+  if [[ -n "$(ini_value https key)" && -n "$(ini_value https cert)" ]]; then
+    https_active=1
+  else
+    https_active=0
+  fi
+fi
+case "$(printf '%s' "$https_active" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on)
+    for ssl_name in key cert; do
+      ssl_file="$(ini_value https "$ssl_name")"
+      [[ -n "$ssl_file" ]] || continue
+      case "$ssl_file" in
+        /*) ;;
+        *) ssl_file="$APP_DIR/$ssl_file" ;;
+      esac
+      if ! service_can_read "$ssl_file"; then
+        echo "warning: $RUN_USER cannot read ssl $ssl_name $ssl_file; https will fail at startup" >&2
+        readable_hint "$ssl_file"
+      fi
+    done
+    ;;
+esac
+
 # command-line client: symlink so node resolves its requires from $APP_DIR
 echo "Installing wslogin command in /usr/local/bin"
 chmod 0755 "$APP_DIR/wslogin-cli.js"
@@ -142,12 +240,21 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# The server runs as root and hands over to the session user through sudo,
-# detached with setsid (ppid=1), so no root-owned sudo parent stays in the
-# process list. Type=forking keeps systemd tracking that detached daemon as
-# the main process: no PIDFile is written, so systemd guesses it from the
-# unit cgroup (the handover must stay inside the service, which it does).
-Type=forking
+# Run the service directly as the session user: the sudo handover in
+# wslogin-server.js only fires when root starts the server, so the systemd
+# main process is the daemon itself and Type=exec tracks it without a
+# PIDFile. (Type=forking could not: the handover detaches the daemon with
+# setsid and the root launcher exits before the daemon appears in the unit
+# cgroup, so systemd considered the service stopped and left the daemon
+# untracked.) KillMode=process: reattachable termd session daemons and
+# their shells live in the unit cgroup and must survive a server restart.
+# This also means systemctl stop/disable leaves them running; stop the
+# whole cgroup explicitly (systemctl kill --kill-whom=all ${SERVICE}) if
+# that is not wanted. KillMode=mixed cannot be used: a restart is a stop
+# plus a start, so mixed would kill the session daemons there too.
+Type=exec
+User=$RUN_USER
+KillMode=process
 WorkingDirectory=$APP_DIR
 Environment=WSLOGIN_CONFIG=$CONFIG_FILE
 Environment=NODE_ENV=production
@@ -163,8 +270,9 @@ chmod 0644 "/etc/systemd/system/${SERVICE}.service"
 
 # Node 22's libuv io_uring backend deadlocks spawnSync on kernel >= 7
 # (the event loop freezes on a zombie child), which hangs session
-# creation; disable io_uring for the server via a drop-in. The handover
-# in wslogin-server.js re-passes this variable through sudo.
+# creation; disable io_uring for the server via a drop-in (it applies
+# directly now that the daemon runs under systemd; the sudo handover on a
+# root start re-passes this variable explicitly).
 DROPIN_DIR="/etc/systemd/system/${SERVICE}.service.d"
 if [[ ! -e "$DROPIN_DIR/io_uring.conf" ]]; then
   echo "Installing $DROPIN_DIR/io_uring.conf (UV_USE_IO_URING=0)"
