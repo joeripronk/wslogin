@@ -293,16 +293,40 @@ if (window.CanvasAddon) {
 }
 var lastMouseSent={x:-1,y:-1,t:0};
 var dragStart=false;
+function dragRange(a,b) {
+  // the drag start and end keep their own columns and are ordered by row so
+  // the first line starts at the start column and the last ends at the end
+  // column; whole lines in between are copied in full
+  if (a.y!=b.y) return a.y<b.y?{first:a,last:b}:{first:b,last:a};
+  return a.x<=b.x?{first:a,last:b}:{first:b,last:a};
+}
 function dragText(a,b) {
   var buf=term.buffer.active;
-  var y1=Math.min(a.y,b.y), y2=Math.max(a.y,b.y);
+  // viewportY is the buffer line at the top of the viewport (it differs
+  // from baseY when the user scrolled back); the buffer facade has no ydisp
+  var top=buf.viewportY!==undefined?buf.viewportY:buf.baseY;
+  var r=dragRange(a,b), first=r.first, last=r.last;
   var out=[];
-  for (var y=y1; y<=y2; y++) {
-    var line=buf.getLine(buf.baseY+y-1);
+  for (var y=first.y; y<=last.y; y++) {
+    var line=buf.getLine(top+y-1);
     if (!line) continue;
-    out.push(line.translateToString(false));
+    var start=y==first.y?first.x-1:0;
+    var end=y==last.y?last.x:line.length;
+    out.push(line.translateToString(true,start,end));
   }
   return out.join('\n').replace(/\s+$/,'');
+}
+// Mirror the drag as a real xterm selection so the copied range is
+// highlighted while dragging; length counts cells from start to end
+// inclusive (term.select takes buffer rows, i.e. viewport row + viewportY).
+function highlightDrag(a,b) {
+  var buf=term.buffer.active;
+  var top=buf.viewportY!==undefined?buf.viewportY:buf.baseY;
+  var r=dragRange(a,b), first=r.first, last=r.last;
+  var startRow=top+first.y-1, endRow=top+last.y-1;
+  var startCol=first.x-1, endCol=last.x-1;
+  term.select(startCol,startRow,
+    (endRow-startRow)*term.cols+(endCol-startCol)+1);
 }
 function mouseCell(e) {
   if (!term.element) return null;
@@ -328,10 +352,12 @@ function sendMouse(e,b) {
     dragStart=false;
     if (cell && (cell.x!=start.x || cell.y!=start.y)) {
       var t=dragText(start,cell);
-      if (t.length>0) { copyToClipboard(t); term.clearSelection(); }
+      if (t.length>0) copyToClipboard(t);
     }
+    term.clearSelection();
   }
   if (!cell) return;
+  if (b==0 && dragStart) highlightDrag(dragStart,cell);
   var now=Date.now();
   if (b==0) {
     if (cell.x==lastMouseSent.x&&cell.y==lastMouseSent.y) return;
