@@ -126,6 +126,7 @@ module.exports = {
   canonicalPayload: canonicalPayload,
   nodeDigest: nodeDigest,
   keyId: keyId,
+  normalizePublicKey: normalizePublicKey,
   sign: sign,
   verify: verify,
   isValidSigver: isValidSigver,

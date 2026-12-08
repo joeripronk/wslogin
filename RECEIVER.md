@@ -105,6 +105,7 @@ receiver_port=9023
 receiver_data_dir=uploads
 receiver_max_size=67108864
 receiver_require_hostkey=false
+receiver_fsync=true
 receiver_active_template=active/<hostname>/<username>/<session>.json
 receiver_store_template=archive/<%date YYYY-mm-dd>/<hostname>/<username>/<session>.json
 receiver_debug=false
@@ -393,12 +394,12 @@ stream id:
 +----------------+-----------------------------+
 ```
 
-The server strips the 4 byte prefix, looks up the stream and writes the data to
-that stream's temporary file. For an append it first seeds the temporary file
-with the stored prefix, so the appended tail forms the complete file. Frames of
-different streams may be interleaved in any order; per stream the order is
-preserved. The uploader sends 128 KiB per frame, so a frame boundary has no
-meaning.
+The server strips the 4 byte prefix and looks up the stream. Full uploads are
+written to a temporary file. An append on reflink-capable storage first seeds a
+temporary file with the stored prefix, so the appended tail forms the complete
+file; on other storage it appends the tail in place. Frames of different streams
+may be interleaved in any order; per stream the order is preserved. The uploader
+sends 128 KiB per frame, so a frame boundary has no meaning.
 
 The log is a sequence of JSON objects, one per line. Line format (internal, may
 evolve):
@@ -427,7 +428,10 @@ The uploader sends the **whole file** for a finished log and for an active
 snapshot whose file pointer does not match the receiver's stored size. When the
 pointer matches, an active snapshot sends only the bytes after it. The receiver
 treats the upload as a snapshot and replaces the stored log for
-`hostname/username/session` atomically.
+`hostname/username/session`. Full uploads and appends on reflink-capable storage
+use an atomic rename. Appends on other storage are appended in place after the
+full SHA-256 check; atomic publication is best effort rather than guaranteed,
+and a rejected append restores its original size when possible.
 
 ### 4. End and confirmation
 

@@ -322,17 +322,26 @@ function has_tailer(file) {
   var stat;
   try { stat = fs.statSync(file); } catch (error) { return false; }
   if (stat.size === 0) return false;
-  var length = Math.min(stat.size, 256*1024);
   var fd;
   try { fd = fs.openSync(file, 'r'); } catch (error) { return false; }
   try {
-    var buffer = Buffer.alloc(length);
-    var read = fs.readSync(fd, buffer, 0, length, stat.size-length);
-    var lines = buffer.toString('utf-8', 0, read).replace(/\n+$/,'').split('\n');
-    try {
-      var record = JSON.parse(lines[lines.length-1]);
-      return record.c === 5;
-    } catch (error) { return false; }
+    var length = Math.min(stat.size, 4*1024);
+    var maxLength = Math.min(stat.size, 256*1024);
+    while (true) {
+      var buffer = Buffer.alloc(length);
+      var read = fs.readSync(fd, buffer, 0, length, stat.size-length);
+      var text = buffer.toString('utf-8', 0, read).replace(/\n+$/,'');
+      var newline = text.lastIndexOf('\n');
+      if (newline >= 0 || length == stat.size) {
+        var line = newline >= 0 ? text.slice(newline + 1) : text;
+        try {
+          var record = JSON.parse(line);
+          return record.c === 5;
+        } catch (error) { return false; }
+      }
+      if (length >= maxLength) return false;
+      length = Math.min(maxLength, length * 4);
+    }
   } finally { fs.closeSync(fd); }
 }
 function write_tailer(file) {
@@ -1337,6 +1346,8 @@ function listDisconnected(username, noFetch) {
             sess.snapFetching = false;
             if (!snap) return;
             sess.snapshot = snap.serialized;
+            if (snap.cols) sess.cols = snap.cols;
+            if (snap.rows) sess.rows = snap.rows;
             var t = extract_title(snap.serialized);
             if (t) sess.title = t;
             notifyPickers(username);
@@ -1736,8 +1747,6 @@ wsServer.on('request', function(request) {
           var buf2=buf.substr(1);
           try {
             var m=JSON.parse(buf2);
-            var log={t:now(),d:buf2,c:0};
-            //console.log('write: '+JSON.stringify(log));
             switch (m.cmd) {
               case 'size':
                 // Client-reported window size, sent on connect before the
@@ -1746,12 +1755,13 @@ wsServer.on('request', function(request) {
                 if (!connection.viewonly && validSize(m.cols, m.rows)) {
                   connection.columns = m.cols;
                   connection.rows = m.rows;
-                  if (connection.sessioncookie!=false) {
-                    var sizeSession=sessions[connection.username][connection.sessioncookie];
-                    if (sizeSession.pty && sizeSession.pty.cols===m.cols && sizeSession.pty.rows===m.rows) break;
-                    var sizelog={t:now(),d:JSON.stringify({cmd:"resize",cols:m.cols,rows:m.rows}),c:0};
-                    if (sizeSession.pty) sizeSession.pty.resize(m.cols,m.rows);
-                    var sizewritten=append_session_log(sizeSession,sizelog);
+                  if (connection.username && connection.sessioncookie) {
+                    var sizeSession=sessions[connection.username]
+                      ? sessions[connection.username][connection.sessioncookie] : null;
+                    if (sizeSession) {
+                      if (sizeSession.pty && sizeSession.pty.cols===m.cols && sizeSession.pty.rows===m.rows) break;
+                      if (sizeSession.pty) sizeSession.pty.resize(m.cols,m.rows);
+                    }
                   }
                 }
                 break;;
@@ -1759,28 +1769,13 @@ wsServer.on('request', function(request) {
                 if (!connection.viewonly && validSize(m.cols, m.rows)) {
                   connection.columns = m.cols;
                   connection.rows = m.rows;
-                   if (connection.sessioncookie!=false) {
-                     var rsession=sessions[connection.username][connection.sessioncookie];
-                     if (rsession && rsession.pty) {
-                     if (rsession.pty.cols===m.cols && rsession.pty.rows===m.rows) break;
-                     console.log("received resize to "+m.cols+"x"+m.rows+" "+connection.sessioncookie+" "+rsession.pty.file);
-                    rsession.pty.resize(m.cols,m.rows);
-                    console.log("writing to "+connection.username+" "+connection.sessioncookie+" "+rsession.pty.file);
-                     var written=append_session_log(sessions[connection.username][connection.sessioncookie],log);
-                     if(Object.keys(sessions[connection.username][connection.sessioncookie]['connections']).length>0) {
-                      //  console.log("broadcasting resize");
-                      for (const [key, conn] of Object.entries(sessions[connection.username][connection.sessioncookie]['connections'])) {
-                        if (true || key!=index) {
-                          if (conn.paused) {
-                            console.log("buffering 0 for "+key+" session "+connection.sessioncookie);
-                            bufferSend(conn, '\0' + buf2);
-                          } else {
-                            //console.log("sending resize to "+key);
-                            conn.sendUTF('\0'+buf2);
-                          }
-                        }
-                      }
-                    }
+                  if (connection.username && connection.sessioncookie) {
+                    var rsession=sessions[connection.username]
+                      ? sessions[connection.username][connection.sessioncookie] : null;
+                    if (rsession && rsession.pty) {
+                      if (rsession.pty.cols===m.cols && rsession.pty.rows===m.rows) break;
+                      console.log("received resize to "+m.cols+"x"+m.rows+" "+connection.sessioncookie+" "+rsession.pty.file);
+                      rsession.pty.resize(m.cols,m.rows);
                     }
                   } else {
                     connection.columns = m.cols;

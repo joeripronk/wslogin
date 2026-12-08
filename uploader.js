@@ -11,8 +11,8 @@ const audit = require('./audit');
 
 const MAX_ATTEMPTS = 5;
 const UPLOAD_TIMEOUT_MS = 300000;
-const CHUNK_SIZE = 128 * 1024;
-const DEFAULT_HIGH_WATER_MARK = 1024 * 1024;
+const CHUNK_SIZE = 1024 * 1024;
+const DEFAULT_HIGH_WATER_MARK = 4 * 1024 * 1024;
 const DEFAULT_CONNECTIONS = 4;
 const RETRY_BASE_MS = 1000;
 const LOG_SUFFIX = '.json';
@@ -78,6 +78,34 @@ async function hashFileRange(file, start, size, hash) {
   return read;
 }
 
+// Reads exactly [start, size) into memory, or returns null when the file
+// cannot provide that range (shrunk or unreadable while reading).
+async function readRange(file, start, size) {
+  var length = size - start;
+  if (length <= 0) return Buffer.alloc(0);
+  var handle = null;
+  try {
+    handle = await fs.promises.open(file, 'r');
+    var buffer = Buffer.allocUnsafe(length);
+    var read = 0;
+    while (read < length) {
+      var result = await handle.read(buffer, read, length - read, start + read);
+      if (!result.bytesRead) break;
+      read += result.bytesRead;
+    }
+    return read === length ? buffer : null;
+  } catch (error) {
+    return null;
+  } finally {
+    if (handle) { try { await handle.close(); } catch (ignored) {} }
+  }
+}
+
+// A snapshot's new bytes are hashed before they can be announced, and then
+// read from disk a second time to be sent. Deltas up to this size are read
+// once into memory instead: hashed here and handed to the transport.
+var MAX_TAIL_CACHE = 4 * 1024 * 1024;
+
 // Hashes a snapshot of the file. Active logs keep growing while they are read,
 // so the size is fixed up front and only those bytes are hashed. The uploaded
 // snapshot is therefore always a consistent prefix of the log. A rolling hash
@@ -88,21 +116,30 @@ async function hashFileStream(file, states) {
   var stat = await fs.promises.stat(file);
   var state = states ? states.get(file) : null;
   var hash;
+  var tailStart = 0;
   if (state && stat.size >= state.size
-      && (stat.size > state.size || state.mtimeMs === stat.mtimeMs)) {
+      && (stat.size > state.size || stat.mtimeMs === state.mtimeMs)) {
     hash = state.hash;
-    await hashFileRange(file, state.size, stat.size, hash);
+    tailStart = state.size;
   } else {
     hash = crypto.createHash('sha256');
-    await hashFileRange(file, 0, stat.size, hash);
   }
+  var delta = stat.size - tailStart;
+  var tail = delta > 0 && delta <= MAX_TAIL_CACHE
+    ? await readRange(file, tailStart, stat.size) : null;
+  if (tail) hash.update(tail);
+  else await hashFileRange(file, tailStart, stat.size, hash);
   rememberHashState(states, file, hash, stat.size, stat.mtimeMs);
-  return {size: stat.size, sha256: hash.copy().digest('hex')};
+  return {size: stat.size, sha256: hash.copy().digest('hex'),
+    tail: tail ? {start: tailStart, data: tail} : null};
 }
 
 // Session logs are JSON lines; the first record's timestamp is the start time.
 // Fall back to the file modification time when it cannot be read.
+var startDateCache = new Map();
 async function readStartDate(file) {
+  var cached = startDateCache.get(file);
+  if (cached && Number.isFinite(cached.value)) return cached.value;
   var handle = null;
   try {
     handle = await fs.promises.open(file, 'r');
@@ -110,7 +147,11 @@ async function readStartDate(file) {
     var result = await handle.read(buffer, 0, buffer.length, 0);
     var line = buffer.toString('utf-8', 0, result.bytesRead).split('\n')[0];
     var record = JSON.parse(line);
-    if (Number.isFinite(record.t) && record.t > 0) return record.t;
+    if (Number.isFinite(record.t) && record.t > 0) {
+      startDateCache.set(file, {value: record.t});
+      if (startDateCache.size > 10000) startDateCache.delete(startDateCache.keys().next().value);
+      return record.t;
+    }
   } catch (error) {
   } finally {
     if (handle) {
@@ -119,7 +160,10 @@ async function readStartDate(file) {
   }
   try {
     var stat = await fs.promises.stat(file);
-    return stat.mtimeMs / 1000;
+    var value = stat.mtimeMs / 1000;
+    startDateCache.set(file, {value: value});
+    if (startDateCache.size > 10000) startDateCache.delete(startDateCache.keys().next().value);
+    return value;
   } catch (error) {
     return Date.now() / 1000;
   }
@@ -163,15 +207,35 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
 
   // Binary frames are prefixed with the 4 byte big endian stream id so several
   // interleaved streams can share one socket.
-  function sendChunk(conn, id, data) {
+  function sendChunk(conn, stream, data) {
     return new Promise(function(resolve, reject) {
       var frame = Buffer.allocUnsafe(4 + data.length);
-      frame.writeUInt32BE(id >>> 0, 0);
+      frame.writeUInt32BE(stream.id >>> 0, 0);
       data.copy(frame, 4);
       conn.ws.send(frame, {binary: true}, function(error) {
         if (error) reject(error); else resolve();
       });
     });
+  }
+
+  // Parks the pump while the socket send buffer is over the high water mark.
+  // The 50ms monitor wakes it once the buffer drains, so a slow receiver does
+  // not turn into a 2ms polling loop.
+  function waitDrain(conn) {
+    return new Promise(function(resolve) {
+      if (conn.dead || conn.ws.bufferedAmount <= highWaterMark) {
+        resolve();
+        return;
+      }
+      conn.drainWaiters.push(resolve);
+    });
+  }
+
+  function wakeDrain(conn) {
+    if (!conn.drainWaiters.length) return;
+    var waiters = conn.drainWaiters;
+    conn.drainWaiters = [];
+    for (var i = 0; i < waiters.length; i++) waiters[i]();
   }
 
   function makeError(message) {
@@ -213,6 +277,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     conn.dead = true;
     conn.open = false;
     if (conn.monitor) clearInterval(conn.monitor);
+    wakeDrain(conn);
     var index = connections.indexOf(conn);
     if (index >= 0) connections.splice(index, 1);
     var failure = error || new Error('connection closed');
@@ -332,7 +397,8 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
         open: false,
         dead: false,
         saturated: false,
-        pumpRunning: false
+        pumpRunning: false,
+        drainWaiters: []
       };
       var opened = false;
       var released = false;
@@ -359,10 +425,14 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
               conn.saturated = true;
               maybeConnect();
             }
-          } else if (conn.saturated
-              && conn.ws.bufferedAmount < lowWaterMark) {
-            conn.saturated = false;
-            schedulePending();
+          } else {
+            // the pump may be parked waiting for the send buffer to drain:
+            // wake it instead of letting it poll
+            wakeDrain(conn);
+            if (conn.saturated && conn.ws.bufferedAmount < lowWaterMark) {
+              conn.saturated = false;
+              schedulePending();
+            }
           }
         }, 50);
         if (conn.monitor.unref) conn.monitor.unref();
@@ -400,7 +470,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
             conn.saturated = true;
             maybeConnect();
           }
-          await delay(2);
+          await waitDrain(conn);
           continue;
         }
         if (conn.saturated && conn.ws.bufferedAmount < lowWaterMark) {
@@ -422,6 +492,12 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
             break;
           }
           if (stream.size - (stream.start || 0) == 0) {
+            // The tail of an optimistic append may already be on the wire when
+            // the receiver answers 'synced' (it already has this snapshot):
+            // let that reply land before deciding to send 'end', so a settled
+            // stream is not followed by end/data the receiver must ignore.
+            await new Promise(function(resolve) { setImmediate(resolve); });
+            if (stream.settled || conn.dead) continue;
             stream.phase = 'waitingEnd';
             try {
               await sendMessage(conn, {type: 'end', id: stream.id});
@@ -430,10 +506,37 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
             }
             continue;
           }
+          var tail = stream.tail;
+          var tailEnd = tail ? tail.start + tail.data.length : 0;
+          // the cached new bytes: send them from memory instead of re-reading
+          // them from the file (start only moves forward, so this is a prefix
+          // walk; a reset to 0 falls back to the file until it reaches it)
+          if (tail && stream.start >= tail.start && stream.start < tailEnd) {
+            var offset = stream.start - tail.start;
+            var chunk = tail.data.subarray(offset,
+              Math.min(offset + CHUNK_SIZE, tail.data.length));
+            try {
+              await sendChunk(conn, stream, chunk);
+            } catch (error) {
+              failStream(conn, stream, error);
+              continue;
+            }
+            stream.start += chunk.length;
+            if (stream.start >= tailEnd) stream.tail = null;
+            armStreamTimer(conn, stream);
+            progressed = true;
+            continue;
+          }
           if (!stream.reader) {
+            // do not read into the cached range: after it is exhausted the
+            // tail branch above takes over
+            var end = stream.size - 1;
+            if (tail && (stream.start || 0) < tail.start) {
+              end = Math.min(end, tail.start - 1);
+            }
             stream.reader = fs.createReadStream(stream.job.file, {
               start: stream.start || 0,
-              end: stream.size - 1,
+              end: end,
               highWaterMark: CHUNK_SIZE
             })[Symbol.asyncIterator]();
           }
@@ -445,6 +548,8 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
             continue;
           }
           if (result.done) {
+            stream.reader = null;
+            if (tail && stream.start < tailEnd) continue;
             stream.phase = 'waitingEnd';
             try {
               await sendMessage(conn, {type: 'end', id: stream.id});
@@ -454,11 +559,12 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
             continue;
           }
           try {
-            await sendChunk(conn, stream.id, result.value);
+            await sendChunk(conn, stream, result.value);
           } catch (error) {
             failStream(conn, stream, error);
             continue;
           }
+          stream.start += result.value.length;
           armStreamTimer(conn, stream);
           progressed = true;
         }
@@ -624,6 +730,9 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
         sha256: info.sha256,
         offset: info.offset || 0,
         start: 0,
+        // new bytes already hashed in memory: sent from here instead of a
+        // second read of the same range from disk
+        tail: info.tail || null,
         resolve: resolve,
         reject: reject,
         settled: false,
@@ -956,13 +1065,33 @@ function resolveSessionDir(config) {
     : path.join(__dirname, 'sessions');
 }
 
+// One session log entry for a path relative to session_dir, or null when the
+// path is not a session log. Shared by the full walk and the incremental scan
+// the watcher drives.
+function sessionFileEntry(sessionDir, template, relative) {
+  var rel = String(relative || '').replace(/\\/g, '/');
+  var finished = rel.endsWith(FINISHED_SUFFIX);
+  var activeRel = finished ? rel.slice(0, -FINISHED_SUFFIX.length) : rel;
+  if (!activeRel.endsWith(LOG_SUFFIX)) return null;
+  if (activeRel.endsWith('.meta.json')) return null;
+  var values = matchTemplate(template || '<username>/<session>.json',
+    activeRel, ['username', 'session']);
+  if (!values) return null;
+  return {
+    kind: 'log',
+    username: values.username,
+    sessioncookie: values.session,
+    file: path.join(sessionDir, rel),
+    finished: finished
+  };
+}
+
 /**
  * Lists the session logs in session_dir. Active logs are uploaded as
  * snapshots; once wslogin-server.js renames a log to <sessioncookie>.json.done its
  * final copy is uploaded.
  */
 async function listSessionFiles(sessionDir, template) {
-  template = template || '<username>/<session>.json';
   var entries = [];
   async function walk(dir, relative) {
     var items;
@@ -980,24 +1109,122 @@ async function listSessionFiles(sessionDir, template) {
         continue;
       }
       if (!item.isFile()) continue;
-      var finished = item.name.endsWith(FINISHED_SUFFIX);
-      var activeRel = finished
-        ? rel.slice(0, -FINISHED_SUFFIX.length) : rel;
-      if (!activeRel.endsWith(LOG_SUFFIX)) continue;
-      if (activeRel.endsWith('.meta.json')) continue;
-      var values = matchTemplate(template, activeRel, ['username', 'session']);
-      if (!values) continue;
-      entries.push({
-        kind: 'log',
-        username: values.username,
-        sessioncookie: values.session,
-        file: path.join(dir, item.name),
-        finished: finished
-      });
+      var entry = sessionFileEntry(sessionDir, template, rel);
+      if (entry) entries.push(entry);
     }
   }
   await walk(sessionDir, '');
   return entries;
+}
+
+function createSessionWatcher(sessionDir, onEvent, onError) {
+  var root = sessionDir;
+  var watchers = new Map();
+  var closed = false;
+  var syncing = null;
+
+  function report(error) {
+    if (onError) onError(error);
+  }
+
+  function closeKey(key) {
+    var current = watchers.get(key);
+    if (!current) return;
+    watchers.delete(key);
+    try { current.close(); } catch (ignored) {}
+  }
+
+  function eventIgnored(name) {
+    return name.endsWith('.meta') || name.endsWith('.meta.json')
+      || name.endsWith('.tmp') || name.endsWith('.reconnect');
+  }
+
+  // normalizes once: this runs for every filesystem event of every session
+  function emit(eventType, relative) {
+    var name = String(relative || '').replace(/\\/g, '/');
+    if (eventIgnored(name)) return;
+    onEvent(eventType, name);
+  }
+
+  function watchFile(file, relative) {
+    if (closed || watchers.has(file)) return;
+    try {
+      var fileWatcher = fs.watch(file, function(eventType) {
+        // relative is fixed for this watcher: a chatty log fires many events
+        // and path.relative on every one of them is pure overhead
+        emit(eventType, relative);
+        if (eventType == 'rename') {
+          closeKey(file);
+          sync().catch(report);
+        }
+      });
+      fileWatcher.on('error', function(error) {
+        report(error);
+        closeKey(file);
+      });
+      watchers.set(file, fileWatcher);
+    } catch (error) { report(error); }
+  }
+
+  function watchDir(dir, relative) {
+    if (closed || watchers.has(dir)) return;
+    try {
+      var dirWatcher = fs.watch(dir, function(eventType, filename) {
+        // build the relative path from the known one instead of resolving
+        // it against root on every event
+        var name = filename
+          ? (relative ? relative + '/' + filename : String(filename))
+          : relative;
+        emit(eventType, name);
+        if (eventType == 'rename') sync().catch(report);
+      });
+      dirWatcher.on('error', function(error) {
+        report(error);
+        closeKey(dir);
+      });
+      watchers.set(dir, dirWatcher);
+    } catch (error) { report(error); }
+  }
+
+  async function walk(dir, relative) {
+    if (closed) return;
+    var items;
+    try {
+      items = await fs.promises.readdir(dir, {withFileTypes: true});
+    } catch (error) { return; }
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var full = path.join(dir, item.name);
+      var rel = relative ? relative + '/' + item.name : item.name;
+      if (item.isDirectory() && !item.isSymbolicLink()) {
+        watchDir(full, rel);
+        await walk(full, rel);
+      } else if (item.isFile() && item.name.endsWith(LOG_SUFFIX)
+          && !item.name.endsWith('.meta.json')) {
+        watchFile(full, rel);
+      }
+    }
+  }
+
+  async function sync() {
+    if (closed) return;
+    if (syncing) return syncing;
+    syncing = (async function() {
+      watchDir(root, '');
+      await walk(root, '');
+    })();
+    try { await syncing; } finally { syncing = null; }
+  }
+
+  return {
+    sync: sync,
+    close: function() {
+      closed = true;
+      var keys = Array.from(watchers.keys());
+      for (var i = 0; i < keys.length; i++) closeKey(keys[i]);
+      watchers.clear();
+    }
+  };
 }
 
 /**
@@ -1013,6 +1240,7 @@ async function run(config, options) {
       // local scan cache and rescan so every present log is re-announced.
       seen.clear();
       forceList = true;
+      fullScanNeeded = true;
       requestScan(0);
     }
   });
@@ -1042,6 +1270,12 @@ async function run(config, options) {
   var watcher = null;
   var scanning = false;
   var scanAgain = false;
+  var lastScanAt = 0;
+  // The watcher names the path it saw change, so an ordinary write only needs
+  // that one file stat'ed and queued instead of a full walk of session_dir.
+  // Renames (create/delete) and reconnects still force a full scan.
+  var pendingFiles = new Set();
+  var fullScanNeeded = true;
 
   console.log('uploading active and finished sessions matching '
     + sessionTemplate + ' from ' + sessionDir + ' to ' + config.upload_url
@@ -1136,6 +1370,32 @@ async function run(config, options) {
     }
     scanning = true;
     try {
+      // A watcher event for a plain write: only the named files changed, so
+      // stat and queue those instead of walking the whole session_dir. The
+      // present/gone bookkeeping is unchanged and runs on the next full scan.
+      if (!fullScanNeeded && pendingFiles.size > 0 && lastPresent) {
+        var changed = Array.from(pendingFiles);
+        pendingFiles.clear();
+        for (var c = 0; c < changed.length; c++) {
+          var centry = sessionFileEntry(sessionDir, sessionTemplate, changed[c]);
+          if (!centry) continue;
+          var cstat;
+          try {
+            cstat = await fs.promises.stat(centry.file);
+          } catch (error) {
+            fullScanNeeded = true;
+            continue;
+          }
+          var cstamp = cstat.size + ':' + cstat.mtimeMs;
+          if (seen.get(centry.file) == cstamp) continue;
+          if (!centry.finished && !uploadActive) continue;
+          seen.set(centry.file, cstamp);
+          scheduleUpload(centry);
+        }
+        if (!fullScanNeeded) return;
+      }
+      fullScanNeeded = false;
+      pendingFiles.clear();
       var entries;
       try {
         entries = await listSessionFiles(sessionDir, sessionTemplate);
@@ -1147,18 +1407,29 @@ async function run(config, options) {
       var present = new Set();
       var presentKeys = new Set();
       var presentSessions = new Map();
-      for (var i = 0; i < entries.length; i++) {
-        var entry = entries[i];
+      var statResults = new Array(entries.length);
+      var statConcurrency = 32;
+      for (var i = 0; i < entries.length; i += statConcurrency) {
+        var batch = [];
+        for (var j = i; j < entries.length && j < i + statConcurrency; j++) {
+          (function(index, file) {
+            batch.push(fs.promises.stat(file).then(function(stat) {
+              statResults[index] = stat;
+            }, function() {
+              statResults[index] = null;
+            }));
+          })(j, entries[j].file);
+        }
+        await Promise.all(batch);
+      }
+      for (var k = 0; k < entries.length; k++) {
+        var entry = entries[k];
         present.add(entry.file);
         presentKeys.add(sessionKey(entry));
         presentSessions.set(sessionKey(entry),
           {username: entry.username, session: entry.sessioncookie});
-        var stat;
-        try {
-          stat = await fs.promises.stat(entry.file);
-        } catch (error) {
-          continue;
-        }
+        var stat = statResults[k];
+        if (!stat) continue;
         var stamp = stat.size + ':' + stat.mtimeMs;
         if (seen.get(entry.file) == stamp) continue;
         if (!entry.finished && !uploadActive) continue;
@@ -1202,6 +1473,7 @@ async function run(config, options) {
       uploader.send_list(list);
     } finally {
       scanning = false;
+      lastScanAt = Date.now();
       if (scanAgain && !stopping) {
         scanAgain = false;
         requestScan(0);
@@ -1215,12 +1487,15 @@ async function run(config, options) {
   // upload of that session has finished.
   function requestScan(delay) {
     if (stopping || scanTimer) return;
+    var requestedDelay = delay || 0;
+    var scanFloor = requestedDelay === 0 && lastScanAt > 0
+      ? Math.max(0, MIN_ACTIVE_SNAPSHOT_MS - (Date.now() - lastScanAt)) : 0;
     scanTimer = setTimeout(function() {
       scanTimer = null;
       scan().catch(function(error) {
         console.error('[uploader] scan failed: ' + error.message);
       });
-    }, delay);
+    }, Math.max(requestedDelay, scanFloor));
   }
 
   function closeWatcher() {
@@ -1233,12 +1508,18 @@ async function run(config, options) {
   function startWatcher() {
     if (stopping || watcher) return;
     try {
-      watcher = fs.watch(sessionDir, {recursive: true}, function() {
-        requestScan(0);
-      });
-      watcher.on('error', function(error) {
-        console.error('[uploader] file monitor failed: ' + error.message);
-        closeWatcher();
+      watcher = createSessionWatcher(sessionDir,
+        function(eventType, relative) {
+          // a rename can create or remove entries, so the directory set must
+          // be re-read; a plain write only touches the named file
+          if (eventType == 'rename' || !relative) fullScanNeeded = true;
+          else pendingFiles.add(relative);
+          requestScan(0);
+        },
+        function(error) { console.error('[uploader] file monitor failed: ' + error.message); });
+      watcher.sync().catch(function(error) {
+        console.error('[uploader] cannot monitor ' + sessionDir + ': '
+          + error.message + ' (falling back to a scan every ' + interval + 's)');
       });
       console.log('monitoring ' + sessionDir + ' for changes');
     } catch (error) {
@@ -1255,6 +1536,8 @@ async function run(config, options) {
     timer = setTimeout(function() {
       timer = null;
       if (!watcher) startWatcher();
+      // the interval is the safety net for missed events: always walk fully
+      fullScanNeeded = true;
       scan().then(function() {
         schedule();
       }, function(error) {

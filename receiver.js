@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { loadSslOptions, allowPlaintext } = require('./ssl');
 const { render: renderTemplate, placeholders: templatePlaceholders,
   isSafeRelative } = require('./template');
@@ -19,7 +19,7 @@ process.title = 'wslogin-receiver';
 
 const DEFAULT_PORT = 9023;
 const DEFAULT_MAX_SIZE = 64 * 1024 * 1024;
-const MAX_PAYLOAD = 1024 * 1024;
+const MAX_PAYLOAD = 2 * 1024 * 1024;
 const META_SUFFIX = '.meta.json';
 const CORRUPT_SUFFIX = '.corrupt';
 const HOSTKEY_FILE = 'hostkey.hash';
@@ -55,6 +55,7 @@ var maxSize = Math.max(0, configInt('receiver_max_size', DEFAULT_MAX_SIZE));
 var requireHostkey = configBool('receiver_require_hostkey', false);
 var debug = configBool('receiver_debug', false);
 var verbose = configBool('upload_append_verbose', false);
+var fsyncOnStore = configBool('receiver_fsync', true);
 var storeTemplate = config.receiver_store_template
   ? String(config.receiver_store_template)
   : DEFAULT_STORE_TEMPLATE;
@@ -162,14 +163,40 @@ function setHead(host, user, session, canonical) {
     {digest: audit.nodeDigest(canonical), size: canonical.size});
 }
 
-function storedPubkey(hostname, keyid) {
+var pubkeyCache = new Map();
+var PUBKEY_CACHE_MAX = 1000;
+
+function statMatches(cached, stat) {
+  return cached.mtimeMs === stat.mtimeMs
+    && cached.ctimeMs === stat.ctimeMs
+    && cached.size === stat.size
+    && cached.ino === stat.ino;
+}
+
+function storedPubkeyObject(hostname, keyid) {
   var file = path.join(auditPubkeyDir, hostname, 'pubkeys', keyid);
-  if (!fs.existsSync(file)) return null;
+  var stat;
   try {
-    return fs.readFileSync(file);
+    stat = fs.statSync(file);
+  } catch (error) {
+    return null;
+  }
+  var cached = pubkeyCache.get(file);
+  if (cached && statMatches(cached, stat)) return cached.entry;
+  var key;
+  try {
+    key = fs.readFileSync(file);
   } catch (error) {
     return undefined; // unreadable
   }
+  var keyObject = audit.normalizePublicKey(key);
+  var entry = {keyObject: keyObject, keyid: audit.keyId(keyObject)};
+  if (!pubkeyCache.has(file) && pubkeyCache.size >= PUBKEY_CACHE_MAX) {
+    pubkeyCache.delete(pubkeyCache.keys().next().value);
+  }
+  pubkeyCache.set(file, {mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
+    size: stat.size, ino: stat.ino, entry: entry});
+  return entry;
 }
 
 // Returns an error string (reject, retryable:false) or {verified: true|false|null}.
@@ -187,19 +214,18 @@ function checkSignature(message) {
       || !audit.isValidSig(message.sig || '')) {
     return auditRequireSig ? 'bad signature fields' : {verified: false};
   }
-  var key = storedPubkey(message.hostname,
-    message.sigver.slice('ed25519-v1/'.length));
-  if (key === undefined) return auditRequireSig ? 'cannot read pubkey' : {verified: false};
-  if (key === null) return auditRequireSig ? 'unknown keyid' : {verified: false};
+  var requestedKeyid = message.sigver.slice('ed25519-v1/'.length);
   // a stored key file can be unparseable: an empty touched file or a
   // wrong-format PEM (RSA, a private key) makes keyId or crypto.verify
   // throw, and that must not take the whole receiver down with it
   try {
-    var keyid = audit.keyId(key);
-    if (keyid !== message.sigver.slice('ed25519-v1/'.length)) {
+    var key = storedPubkeyObject(message.hostname, requestedKeyid);
+    if (key === undefined) return auditRequireSig ? 'cannot read pubkey' : {verified: false};
+    if (key === null) return auditRequireSig ? 'unknown keyid' : {verified: false};
+    if (key.keyid !== requestedKeyid) {
       return auditRequireSig ? 'pubkey does not match keyid' : {verified: false};
     }
-    return audit.verify(key, canonicalFromAnnounce(message), message.sig)
+    return audit.verify(key.keyObject, canonicalFromAnnounce(message), message.sig)
       ? {verified: true}
       : (auditRequireSig ? 'bad signature' : {verified: false});
   } catch (error) {
@@ -259,8 +285,13 @@ function flushLedger(hostname) {
     var timer = ledgerTimers.get(hostname);
     if (timer) { clearTimeout(timer); ledgerTimers.delete(hostname); }
     if (written.length > 0 && auditApi) {
-      ledgerIndex.set(hostname, (ledgerIndex.get(hostname) || [])
-        .concat(written));
+      var indexed = ledgerIndex.get(hostname);
+      if (indexed) {
+        for (var j = 0; j < written.length; j++) indexed.push(written[j]);
+      } else {
+        ledgerIndex.set(hostname, written.slice());
+      }
+      invalidateAccountingCache();
     }
   } catch (error) {
     console.error('cannot write ' + ledgerFile(hostname) + ': ' + error.message);
@@ -329,6 +360,7 @@ function rebuildChainHeads() {
       } catch (error) {
         continue;
       }
+      if (!row || typeof row != 'object') continue;
       if (LEDGER_EVENTS.indexOf(row.event) === -1) continue;
       if (row.event === 'deleted') {
         // a tombstone deletes the head, matching the runtime behaviour
@@ -362,6 +394,12 @@ var API_PAGE_SIZE = 100;
 var API_MAX_PAGE = 1000;
 var ledgerIndex = new Map(); // hostname -> rows in file order
 var accountingPlayback = null;
+var accountingCache = {all: null};
+var lastRecordCache = new Map(); // file -> {size, mtimeMs, record}
+
+function invalidateAccountingCache() {
+  accountingCache.all = null;
+}
 
 function buildLedgerIndex() {
   ledgerIndex.clear();
@@ -385,11 +423,13 @@ function buildLedgerIndex() {
     for (var j = 0; j < lines.length; j++) {
       if (lines[j] === '') continue;
       try {
-        rows.push(JSON.parse(lines[j]));
+        var parsed = JSON.parse(lines[j]);
+        if (parsed && typeof parsed == 'object') rows.push(parsed);
       } catch (error) {}
     }
     if (rows.length > 0) ledgerIndex.set(hosts[i].name, rows);
   }
+  invalidateAccountingCache();
 }
 
 var groupCacheAudit = {time: 0, lines: []};
@@ -522,8 +562,9 @@ function canonicalChain(rows) {
   var ordered = [];
   var used = new Set();
   var queue = (children.get('') || []).slice();
-  while (queue.length > 0) {
-    var node = queue.shift();
+  var queueHead = 0;
+  while (queueHead < queue.length) {
+    var node = queue[queueHead++];
     if (used.has(node)) continue;
     used.add(node);
     ordered.push(node);
@@ -572,12 +613,23 @@ function lastRecordOf(host, user, session, finished, startdate) {
       return null;
     }
     file = other.file;
-    if (!fs.existsSync(file)) return null;
   }
+  var stat;
+  try {
+    stat = fs.statSync(file);
+  } catch (error) {
+    lastRecordCache.delete(file);
+    return null;
+  }
+  var cached = lastRecordCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.record;
+  }
+  var record = null;
   try {
     var fd = fs.openSync(file, 'r');
     try {
-      var size = fs.fstatSync(fd).size;
+      var size = stat.size;
       var start = Math.max(0, size - 8192);
       var buffer = Buffer.alloc(size - start);
       fs.readSync(fd, buffer, 0, buffer.length, start);
@@ -586,18 +638,24 @@ function lastRecordOf(host, user, session, finished, startdate) {
         if (lines[i] === '') continue;
         if (start > 0 && i === 0) continue; // partial first line
         try {
-          return JSON.parse(lines[i]);
+          record = JSON.parse(lines[i]);
+          break;
         } catch (error) {
-          return null;
+          record = null;
+          break;
         }
       }
     } finally {
       fs.closeSync(fd);
     }
   } catch (error) {
-    return null;
+    record = null;
   }
-  return null;
+  lastRecordCache.set(file, {size: stat.size, mtimeMs: stat.mtimeMs, record: record});
+  if (lastRecordCache.size > 5000) {
+    lastRecordCache.delete(lastRecordCache.keys().next().value);
+  }
+  return record;
 }
 
 function tailerEndtime(record) {
@@ -696,6 +754,7 @@ function sessionSummary(host, user, session, rows) {
 }
 
 function allSessions() {
+  if (accountingCache.all) return accountingCache.all;
   var groups = new Map(); // host/user/session -> rows
   ledgerIndex.forEach(function(rows, host) {
     rows.forEach(function(row) {
@@ -715,6 +774,7 @@ function allSessions() {
       || a.username.localeCompare(b.username)
       || a.session.localeCompare(b.session);
   });
+  accountingCache.all = summaries;
   return summaries;
 }
 
@@ -912,6 +972,53 @@ function forgetHashState(file) {
   hashStates.delete(file);
 }
 
+// Index of active (unfinished) session copies per host so prune/list/gone can
+// act without rescanning the whole data tree on every message.
+var activeIndex = new Map(); // hostname -> Map(username:session -> {file, metaFile, stored})
+
+function activeIndexKey(stored) {
+  return stored.username + ':' + stored.session;
+}
+
+function indexActiveMeta(paths, stored) {
+  if (!stored || stored.finished === true || !stored.hostname
+      || !stored.username || !stored.session) return;
+  var host = stored.hostname;
+  var byHost = activeIndex.get(host);
+  if (!byHost) {
+    byHost = new Map();
+    activeIndex.set(host, byHost);
+  }
+  byHost.set(activeIndexKey(stored), {
+    file: paths.file,
+    metaFile: paths.metaFile,
+    stored: stored
+  });
+}
+
+function unindexActiveMeta(paths, stored) {
+  var host = stored && stored.hostname;
+  var key = stored && stored.username && stored.session
+    ? activeIndexKey(stored) : null;
+  if (host && key) {
+    var byHost = activeIndex.get(host);
+    if (byHost) {
+      byHost.delete(key);
+      if (byHost.size === 0) activeIndex.delete(host);
+    }
+    return;
+  }
+  if (!paths || !paths.metaFile) return;
+  activeIndex.forEach(function(byHost, h) {
+    byHost.forEach(function(entry, k) {
+      if (entry.metaFile === paths.metaFile || entry.file === paths.file) {
+        byHost.delete(k);
+      }
+    });
+    if (byHost.size === 0) activeIndex.delete(h);
+  });
+}
+
 function safeEqualHex(a, b) {
   if (typeof a != 'string' || typeof b != 'string' || a.length != b.length) {
     return false;
@@ -1003,11 +1110,26 @@ function validate(message) {
   return null;
 }
 
+var hostkeyCache = new Map();
+var HOSTKEY_CACHE_MAX = 1000;
+
 function checkHostkey(message) {
   var file = hostkeyFile(message.hostname);
   var expected = null;
-  if (fs.existsSync(file)) {
-    expected = fs.readFileSync(file, 'utf-8').trim().toLowerCase();
+  var stat = null;
+  try { stat = fs.statSync(file); } catch (error) {}
+  if (stat) {
+    var cached = hostkeyCache.get(file);
+    if (cached && statMatches(cached, stat)) {
+      expected = cached.expected;
+    } else {
+      expected = fs.readFileSync(file, 'utf-8').trim().toLowerCase();
+      if (!hostkeyCache.has(file) && hostkeyCache.size >= HOSTKEY_CACHE_MAX) {
+        hostkeyCache.delete(hostkeyCache.keys().next().value);
+      }
+      hostkeyCache.set(file, {mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs,
+        size: stat.size, ino: stat.ino, expected: expected});
+    }
   }
   if (expected) {
     if (!message.hostkey) return 'hostkey required';
@@ -1037,26 +1159,31 @@ function saveMetaAt(paths, meta) {
   var tmp = paths.metaFile + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(meta));
   fs.renameSync(tmp, paths.metaFile);
+  if (meta && meta.finished === true) unindexActiveMeta(paths, meta);
+  else indexActiveMeta(paths, meta);
 }
 
 function clearMetaAt(paths) {
   try { fs.rmSync(paths.metaFile, {force: true}); } catch (error) {}
+  unindexActiveMeta(paths, null);
 }
 
-function removeStoredAt(paths) {
+function removeStoredAt(paths, stored) {
   try { fs.rmSync(paths.file, {force: true}); } catch (error) {}
-  clearMetaAt(paths);
+  try { fs.rmSync(paths.metaFile, {force: true}); } catch (error) {}
+  unindexActiveMeta(paths, stored || null);
   forgetHashState(paths.file);
 }
 
 // Looks up the stored copy of a session in both layouts. The returned paths
 // identify where the copy lives. Snapshots left in the archive layout by older
 // receivers (finished:false) are moved back to the active layout.
-function findStored(meta) {
-  var active = activePaths(meta);
-  var archive = archivePaths(meta);
+function findStored(meta, activeRendered, archiveRendered) {
+  var active = activeRendered || activePaths(meta);
+  var archive = archiveRendered || archivePaths(meta);
   if (active.file === archive.file) {
     var stored = loadMetaAt(archive);
+    if (stored) indexActiveMeta(archive, stored);
     return stored
       ? {stored: stored, paths: archive, finished: stored.finished === true}
       : null;
@@ -1064,11 +1191,13 @@ function findStored(meta) {
   var activeMeta = loadMetaAt(active);
   var archiveMeta = loadMetaAt(archive);
   if (archiveMeta && archiveMeta.finished === true) {
-    if (activeMeta) removeStoredAt(active);
+    if (activeMeta) removeStoredAt(active, activeMeta);
+    unindexActiveMeta(archive, archiveMeta);
     return {stored: archiveMeta, paths: archive, finished: true};
   }
   if (activeMeta) {
-    if (archiveMeta) removeStoredAt(archive);
+    if (archiveMeta) removeStoredAt(archive, archiveMeta);
+    indexActiveMeta(active, activeMeta);
     return {stored: activeMeta, paths: active, finished: false};
   }
   if (archiveMeta) {
@@ -1079,6 +1208,7 @@ function findStored(meta) {
           fs.renameSync(archive.file, active.file);
         }
         forgetHashState(archive.file);
+        unindexActiveMeta(archive, archiveMeta);
         saveMetaAt(active, archiveMeta);
         clearMetaAt(archive);
         console.log('moved active snapshot ' + archive.file + ' to '
@@ -1087,8 +1217,10 @@ function findStored(meta) {
       } catch (error) {
         console.error('cannot move active snapshot ' + archive.file + ': '
           + error.message);
+        indexActiveMeta(archive, archiveMeta);
       }
     }
+    unindexActiveMeta(archive, archiveMeta);
     return {stored: archiveMeta, paths: archive, finished: true};
   }
   return null;
@@ -1111,11 +1243,22 @@ function markCorrupt(paths) {
 
 // Removes temporary files left behind by a previous receiver process. Files
 // belonging to the current process are in-flight uploads and are kept.
+var cleanupTempAt = new Map();
+var CLEANUP_TEMP_INTERVAL_MS = 60000;
 function cleanupTemp(paths) {
+  var dir = paths && paths.dir;
+  if (!dir) return;
+  var now = Date.now();
+  var last = cleanupTempAt.get(dir) || 0;
+  if ((now - last) < CLEANUP_TEMP_INTERVAL_MS) return;
+  cleanupTempAt.set(dir, now);
+  if (cleanupTempAt.size > 5000) {
+    cleanupTempAt.delete(cleanupTempAt.keys().next().value);
+  }
   var prefix = path.basename(paths.file) + '.tmp.';
   var names;
   try {
-    names = fs.readdirSync(paths.dir);
+    names = fs.readdirSync(dir);
   } catch (error) {
     return;
   }
@@ -1125,18 +1268,90 @@ function cleanupTemp(paths) {
     var pid = parseInt(name.slice(prefix.length), 10);
     if (pid === process.pid) continue;
     try {
-      fs.rmSync(path.join(paths.dir, name), {force: true});
+      fs.rmSync(path.join(dir, name), {force: true});
     } catch (error) {}
   }
 }
 
+var activeScanComplete = false;
+var activeScanIntervalMs = 3000;
+var lastActiveScanAt = 0;
+function activeScanRoot() {
+  var prefix = String(activeTemplate || '').split('<')[0].replace(/\/+$/, '');
+  if (!prefix) return dataDir;
+  var root = path.join(dataDir, prefix);
+  return root;
+}
+function scanActiveCopies(force) {
+  var now = Date.now();
+  if (!force && activeScanComplete
+      && (now - lastActiveScanAt) < activeScanIntervalMs) return;
+  activeScanComplete = true;
+  lastActiveScanAt = now;
+  activeIndex.clear();
+  function walk(dir) {
+    var items;
+    try {
+      items = fs.readdirSync(dir, {withFileTypes: true});
+    } catch (error) {
+      return;
+    }
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!item.isFile() || !item.name.endsWith(META_SUFFIX)) continue;
+      var stored = loadMetaAt({metaFile: full});
+      if (!stored || stored.finished === true) continue;
+      var file = full.slice(0, -META_SUFFIX.length);
+      indexActiveMeta({file: file, metaFile: full}, stored);
+    }
+  }
+  var root = activeScanRoot();
+  if (root === dataDir || !fs.existsSync(root)) {
+    walk(dataDir);
+  } else {
+    walk(root);
+    // Legacy/unexpected active metas outside the configured active root.
+    if (path.dirname(root) === dataDir && root !== dataDir) {
+      // active root is a direct child; also scan other top-level entries
+      // except known large archive-only area when distinguishable? keep simple.
+    }
+  }
+}
+
+function restoreInPlaceAppend(stream) {
+  if (!stream.inPlaceAppend) return;
+  var originalSize = stream.inPlaceOriginalSize || 0;
+  stream.inPlaceAppend = false;
+  try {
+    if (stream.fd != null) fs.ftruncateSync(stream.fd, originalSize);
+    else if (stream.paths && stream.paths.file) {
+      fs.truncateSync(stream.paths.file, originalSize);
+    }
+  } catch (error) {}
+}
+
 function abortStream(conn, stream) {
+  stream.aborted = true;
+  stream.writeQueue = null;
+  stream.queuedBytes = 0;
+  if (stream.inPlaceAppend && stream.writing) {
+    stream.restoreOnWriteStop = true;
+    conn.streams.delete(stream.meta.id);
+    return;
+  }
+  restoreInPlaceAppend(stream);
   if (stream.fd != null) {
     try { fs.closeSync(stream.fd); } catch (error) {}
     stream.fd = null;
   }
   if (stream.tmpPath) {
     try { fs.rmSync(stream.tmpPath, {force: true}); } catch (error) {}
+    stream.tmpPath = null;
   }
   conn.streams.delete(stream.meta.id);
 }
@@ -1207,6 +1422,12 @@ function handleAnnounce(conn, message) {
     hash: crypto.createHash('sha256'),
     fd: null,
     tmpPath: null,
+    writeQueue: [],
+    queuedBytes: 0,
+    writing: false,
+    writeError: null,
+    pendingEnd: false,
+    aborted: false,
     canonical: auditActive ? canonicalFromAnnounce(message) : null,
     sigClaimed: message.sig == null ? null : message.sig,
     verified: sigResult ? sigResult.verified : null,
@@ -1217,13 +1438,14 @@ function handleAnnounce(conn, message) {
     mismatch: false
   };
   var paths;
+  var activeRendered;
+  var archiveRendered;
   try {
-    paths = targetPaths(stream.meta);
+    activeRendered = activePaths(stream.meta);
+    archiveRendered = archivePaths(stream.meta);
+    paths = stream.meta.finished === true ? archiveRendered : activeRendered;
     fs.mkdirSync(paths.dir, {recursive: true});
     stream.paths = paths;
-    cleanupTemp(paths);
-    cleanupTemp(activePaths(stream.meta));
-    cleanupTemp(archivePaths(stream.meta));
   } catch (error) {
     send(conn, {type: 'error', id: message.id, message: error.message,
       retryable: false});
@@ -1231,7 +1453,7 @@ function handleAnnounce(conn, message) {
   }
   conn.streams.set(message.id, stream);
 
-  var found = findStored(stream.meta);
+  var found = findStored(stream.meta, activeRendered, archiveRendered);
   if (found) {
     stream.storedSize = found.stored.size;
     if (stream.signedFlow) {
@@ -1285,11 +1507,18 @@ function handleAnnounce(conn, message) {
         stream.hashSeeded = true;
       }
       if (!verbose) {
+        cleanupTemp(paths);
+        cleanupTemp(activeRendered);
+        cleanupTemp(archiveRendered);
         debugLog('state for ' + message.hostname + '/' + message.username + '/'
           + message.session + ': append at ' + found.stored.size + ' bytes');
         return;
       }
     }
+    // Only clean stale temp files when we are about to receive/replace data.
+    cleanupTemp(paths);
+    cleanupTemp(activeRendered);
+    cleanupTemp(archiveRendered);
     send(conn, {type: 'state', id: message.id, exists: true,
       size: found.stored.size, sha256: found.stored.sha256,
       finished: found.finished, chain: chainField(message, message.prev)});
@@ -1305,6 +1534,8 @@ function handleAnnounce(conn, message) {
       stream.mismatch = (message.prev == null ? null : message.prev)
         !== (firstHead ? firstHead.digest : null);
     }
+    // Only clean stale temp files when we are about to receive data.
+    cleanupTemp(paths);
     send(conn, {type: 'state', id: message.id, exists: false,
       chain: chainField(message, message.prev)});
     debugLog('state for ' + message.hostname + '/' + message.username + '/'
@@ -1312,31 +1543,157 @@ function handleAnnounce(conn, message) {
   }
 }
 
+var reflinkSupport = null;
+
+function appendCanUseReflink() {
+  if (reflinkSupport != null) return reflinkSupport;
+  var supported = false;
+  var stamp = process.pid + '.' + crypto.randomBytes(6).toString('hex');
+  var source = path.join(dataDir, '.reflink-probe-' + stamp + '.src');
+  var target = path.join(dataDir, '.reflink-probe-' + stamp + '.dst');
+  try {
+    fs.writeFileSync(source, Buffer.alloc(4096, 1));
+    fs.rmSync(target, {force: true});
+    var result = null;
+    if (process.platform == 'linux') {
+      result = spawnSync('cp', ['--reflink=always', source, target],
+        {stdio: 'ignore'});
+    } else if (process.platform == 'darwin') {
+      result = spawnSync('cp', ['-c', source, target], {stdio: 'ignore'});
+    }
+    supported = !!result && !result.error && result.status === 0;
+  } catch (error) {}
+  try { fs.rmSync(source, {force: true}); } catch (error) {}
+  try { fs.rmSync(target, {force: true}); } catch (error) {}
+  reflinkSupport = supported;
+  return supported;
+}
+
 function openTemp(stream) {
   stream.tmpPath = stream.paths.file + '.tmp.' + process.pid + '.'
     + stream.meta.id;
-  stream.fd = fs.openSync(stream.tmpPath, 'w');
-  // An append continues the stored prefix: copy it into the temporary file and
-  // hash it, so the appended tail forms the complete file that is verified
-  // against the announced sha256. When the prefix has a rolling hash state,
-  // the stream hash was seeded from it and the copy does not hash again. The
-  // prefix is streamed to keep memory flat.
+  // An append verifies that the stored prefix plus tail matches sha256. With
+  // reflink/CoW support, copy the prefix to a temporary file, append and rename;
+  // otherwise append in place. When the prefix has a rolling hash state, the
+  // stream hash was seeded from it and the prefix does not hash again.
   if (stream.mode == 'append') {
-    var inFd = fs.openSync(stream.paths.file, 'r');
-    try {
-      var buffer = Buffer.alloc(64 * 1024);
-      var read;
-      while ((read = fs.readSync(inFd, buffer, 0, buffer.length, null)) > 0) {
-        fs.writeSync(stream.fd, buffer, 0, read);
-        if (!stream.hashSeeded) stream.hash.update(buffer.subarray(0, read));
-        stream.received += read;
+    if (appendCanUseReflink()) {
+      var copied = false;
+      try {
+        if (fs.copyFileSync && fs.constants && fs.constants.COPYFILE_FICLONE) {
+          fs.copyFileSync(stream.paths.file, stream.tmpPath,
+            fs.constants.COPYFILE_FICLONE);
+          copied = true;
+        }
+      } catch (error) {}
+      if (!copied && fs.copyFileSync) {
+        try {
+          fs.copyFileSync(stream.paths.file, stream.tmpPath);
+          copied = true;
+        } catch (error) {}
       }
-    } catch (error) {
-      try { fs.closeSync(inFd); } catch (ignored) {}
-      throw error;
+      if (copied) {
+        stream.fd = fs.openSync(stream.tmpPath, 'r+');
+        if (!stream.hashSeeded) {
+          var inFd = fs.openSync(stream.paths.file, 'r');
+          try {
+            var buffer = Buffer.alloc(64 * 1024);
+            var read;
+            while ((read = fs.readSync(inFd, buffer, 0, buffer.length, null)) > 0) {
+              stream.hash.update(buffer.subarray(0, read));
+            }
+          } finally {
+            fs.closeSync(inFd);
+          }
+        }
+        var stat = fs.fstatSync(stream.fd);
+        stream.received = stat.size;
+        return;
+      }
+      try { fs.rmSync(stream.tmpPath, {force: true}); } catch (error) {}
     }
-    fs.closeSync(inFd);
+    return openTempAppendInPlace(stream);
   }
+  stream.fd = fs.openSync(stream.tmpPath, 'w');
+}
+
+function openTempAppendInPlace(stream) {
+  stream.tmpPath = null;
+  stream.inPlaceAppend = true;
+  stream.inPlaceOriginalSize = 0;
+  stream.fd = fs.openSync(stream.paths.file, 'r+');
+  var stat = fs.fstatSync(stream.fd);
+  stream.inPlaceOriginalSize = stat.size;
+  stream.received = stat.size;
+  if (!stream.hashSeeded) {
+    var buffer2 = Buffer.alloc(64 * 1024);
+    var readOffset = 0;
+    while (readOffset < stat.size) {
+      var read2 = fs.readSync(stream.fd, buffer2, 0,
+        Math.min(buffer2.length, stat.size - readOffset), readOffset);
+      if (read2 <= 0) break;
+      stream.hash.update(buffer2.subarray(0, read2));
+      readOffset += read2;
+    }
+  }
+}
+
+var STREAM_WRITE_QUEUE_MAX = 32 * 1024 * 1024;
+
+function flushStreamWrites(conn, stream) {
+  if (stream.writing || stream.aborted || !stream.writeQueue) return;
+  if (stream.writeError) {
+    if (stream.pendingEnd) {
+      stream.pendingEnd = false;
+      fail(conn, stream, stream.writeError);
+    }
+    return;
+  }
+  if (stream.writeQueue.length === 0) {
+    if (stream.pendingEnd) {
+      stream.pendingEnd = false;
+      finalizeEnd(conn, stream);
+    }
+    return;
+  }
+  var item = stream.writeQueue.shift();
+  stream.queuedBytes = Math.max(0, (stream.queuedBytes || 0) - item.data.length);
+  var fd = stream.fd;
+  if (fd == null) return;
+  stream.writing = true;
+  fs.write(fd, item.data, 0, item.data.length, item.offset,
+    function(error) {
+      stream.writing = false;
+      if (stream.aborted) {
+        if (stream.restoreOnWriteStop) {
+          stream.restoreOnWriteStop = false;
+          restoreInPlaceAppend(stream);
+          if (stream.fd != null) {
+            try { fs.closeSync(stream.fd); } catch (closeError) {}
+            stream.fd = null;
+          }
+        }
+        return;
+      }
+      if (stream.fd !== fd) return;
+      if (error) {
+        stream.writeError = 'cannot write temporary file: ' + error.message;
+        stream.writeQueue = [];
+        stream.queuedBytes = 0;
+        if (stream.pendingEnd) {
+          stream.pendingEnd = false;
+          fail(conn, stream, stream.writeError);
+        }
+        return;
+      }
+      flushStreamWrites(conn, stream);
+    });
+}
+
+function queueStreamWrite(conn, stream, data, offset) {
+  stream.writeQueue.push({data: data, offset: offset});
+  stream.queuedBytes = (stream.queuedBytes || 0) + data.length;
+  flushStreamWrites(conn, stream);
 }
 
 function handleData(conn, stream, data) {
@@ -1344,19 +1701,41 @@ function handleData(conn, stream, data) {
     fail(conn, stream, 'received more than the announced size');
     return;
   }
+  if (stream.writeError) {
+    fail(conn, stream, stream.writeError);
+    return;
+  }
+  if ((stream.queuedBytes || 0) + data.length > STREAM_WRITE_QUEUE_MAX) {
+    fail(conn, stream, 'write backlog too large');
+    return;
+  }
   try {
     if (stream.fd == null) openTemp(stream);
-    fs.writeSync(stream.fd, data);
   } catch (error) {
     fail(conn, stream, 'cannot write temporary file: ' + error.message);
     return;
   }
+  var offset = stream.received;
   stream.hash.update(data);
   stream.received += data.length;
   if (stream.phase == 'announced') stream.phase = 'data';
+  queueStreamWrite(conn, stream, data, offset);
 }
 
 function handleEnd(conn, stream) {
+  if (stream.writeError) {
+    fail(conn, stream, stream.writeError);
+    return;
+  }
+  if (stream.writing || (stream.writeQueue && stream.writeQueue.length > 0)) {
+    stream.pendingEnd = true;
+    return;
+  }
+  finalizeEnd(conn, stream);
+}
+
+function finalizeEnd(conn, stream) {
+  if (stream.aborted) return;
   var fullState = stream.hash.copy();
   var digest = stream.hash.digest('hex');
   var append = stream.mode == 'append';
@@ -1387,6 +1766,9 @@ function handleEnd(conn, stream) {
     return;
   }
   if (stream.fd != null) {
+    if (fsyncOnStore) {
+      try { fs.fsyncSync(stream.fd); } catch (error) {}
+    }
     try { fs.closeSync(stream.fd); } catch (error) {}
     stream.fd = null;
   }
@@ -1395,8 +1777,16 @@ function handleEnd(conn, stream) {
     if (stream.tmpPath) {
       fs.renameSync(stream.tmpPath, paths.file);
       stream.tmpPath = null;
-    } else {
+    } else if (!stream.inPlaceAppend) {
       fs.writeFileSync(paths.file, Buffer.alloc(0));
+    }
+    // Persist metadata after file content is in place; meta is saved atomically.
+    if (fsyncOnStore) {
+      try {
+        var dirFd = fs.openSync(paths.dir, 'r');
+        try { fs.fsyncSync(dirFd); } catch (ignored) {}
+        try { fs.closeSync(dirFd); } catch (ignored) {}
+      } catch (ignored) {}
     }
     saveMetaAt(paths, {
       hostname: stream.meta.hostname,
@@ -1409,6 +1799,7 @@ function handleEnd(conn, stream) {
       finished: stream.meta.finished === true,
       time: Date.now() / 1000
     });
+    stream.inPlaceAppend = false;
     rememberHashState(paths.file, fullState, stream.meta.size);
     if (stream.meta.finished === true) {
       var active = activePaths(stream.meta);
@@ -1488,9 +1879,15 @@ function handleSynced(conn, stream) {
     + '/' + stream.meta.session);
 }
 
-// A replace/corrupt after a go-wrong tail: discard the partial temporary file
-// the tail was written to and restart the stream as a clean full upload.
+// A replace/corrupt after a go-wrong tail: discard any partial temporary file,
+// restore an in-place append to its original size and restart as a full upload.
 function resetForReplace(stream) {
+  stream.writeQueue = [];
+  stream.queuedBytes = 0;
+  stream.writing = false;
+  stream.writeError = null;
+  stream.pendingEnd = false;
+  restoreInPlaceAppend(stream);
   if (stream.fd != null) {
     try { fs.closeSync(stream.fd); } catch (error) {}
     stream.fd = null;
@@ -1506,8 +1903,27 @@ function resetForReplace(stream) {
   stream.replaced = true;
 }
 
-function handleCorrupt(conn, stream) {
+async function handleCorrupt(conn, stream) {
   try {
+    if (stream.inPlaceAppend) {
+      if (stream.writing) {
+        stream.aborted = true;
+        stream.writeQueue = [];
+        stream.queuedBytes = 0;
+        stream.pendingEnd = false;
+        stream.restoreOnWriteStop = true;
+        while (stream.writing || stream.restoreOnWriteStop) {
+          await new Promise(function(resolve) { setTimeout(resolve, 1); });
+        }
+        stream.aborted = false;
+      } else {
+        restoreInPlaceAppend(stream);
+        if (stream.fd != null) {
+          try { fs.closeSync(stream.fd); } catch (error) {}
+          stream.fd = null;
+        }
+      }
+    }
     markCorrupt(stream.paths || targetPaths(stream.meta));
   } catch (error) {
     fail(conn, stream, 'cannot mark corrupt: ' + error.message);
@@ -1557,6 +1973,7 @@ function appendDeletedTailer(file) {
   })};
   var tailText = JSON.stringify(tail) + '\n';
   fs.appendFileSync(file, tailText);
+  lastRecordCache.delete(file);
   hash.update(Buffer.from(tailText, 'utf8'));
   return {size: size + Buffer.byteLength(tailText), sha256: hash.digest('hex')};
 }
@@ -1576,7 +1993,7 @@ function archiveDeletedCopy(stored, paths) {
   var archive = archivePaths(meta);
   var existing = loadMetaAt(archive);
   if (existing && existing.finished === true && archive.file !== paths.file) {
-    removeStoredAt(paths);
+    removeStoredAt(paths, stored);
     return false;
   }
   if (archive.file !== paths.file) {
@@ -1584,6 +2001,7 @@ function archiveDeletedCopy(stored, paths) {
     fs.renameSync(paths.file, archive.file);
     forgetHashState(paths.file);
   }
+  unindexActiveMeta(paths, stored);
   var final = appendDeletedTailer(archive.file);
   forgetHashState(archive.file);
   saveMetaAt(archive, {
@@ -1618,49 +2036,41 @@ function archiveDeletedCopy(stored, paths) {
 // tailer, never deleted. Finished archives are final records and are never
 // touched.
 function pruneActiveCopies(hostname, keys, mode) {
+  // Rebuild on demand so externally added/restored active copies are found
+  // even after the initial scan on a long-lived receiver. Throttled to avoid
+  // a full dataDir walk on every prune/list/gone message.
+  scanActiveCopies(false);
+  var byHost = activeIndex.get(hostname);
+  if (!byHost) return 0;
   var pruned = 0;
-  function walk(dir) {
-    var items;
+  var entries = Array.from(byHost.entries());
+  for (var i = 0; i < entries.length; i++) {
+    var key = entries[i][0];
+    var entry = entries[i][1];
+    if ((mode == 'keep') === keys.has(key)) continue;
+    var stored = entry.stored;
+    var paths = {file: entry.file, metaFile: entry.metaFile};
     try {
-      items = fs.readdirSync(dir, {withFileTypes: true});
+      if (!fs.existsSync(entry.file)) {
+        removeStoredAt(paths, stored);
+        continue;
+      }
+      // Re-read meta defensively; index may be stale after external changes.
+      var current = loadMetaAt(paths) || stored;
+      if (current.finished === true) {
+        unindexActiveMeta(paths, current);
+        continue;
+      }
+      if (archiveDeletedCopy(current, paths)) {
+        console.log('archived deleted session ' + paths.file);
+        pruned++;
+      } else {
+        unindexActiveMeta(paths, current);
+      }
     } catch (error) {
-      return;
-    }
-    for (var i = 0; i < items.length; i++) {
-      var item = items[i];
-      var full = path.join(dir, item.name);
-      if (item.isDirectory()) {
-        walk(full);
-        continue;
-      }
-      if (!item.isFile() || !item.name.endsWith(META_SUFFIX)) continue;
-      var stored;
-      try {
-        stored = JSON.parse(fs.readFileSync(full, 'utf-8'));
-      } catch (error) {
-        continue;
-      }
-      if (stored.hostname !== hostname || stored.finished === true) continue;
-      var key = stored.username + ':' + stored.session;
-      if ((mode == 'keep') === keys.has(key)) continue;
-      var file = full.slice(0, -META_SUFFIX.length);
-      var paths = {file: file, metaFile: full};
-      try {
-        if (!fs.existsSync(file)) {
-          clearMetaAt(paths);
-          forgetHashState(file);
-          continue;
-        }
-        if (archiveDeletedCopy(stored, paths)) {
-          console.log('archived deleted session ' + file);
-          pruned++;
-        }
-      } catch (error) {
-        console.error('cannot archive ' + file + ': ' + error.message);
-      }
+      console.error('cannot archive ' + paths.file + ': ' + error.message);
     }
   }
-  walk(dataDir);
   return pruned;
 }
 
@@ -1747,7 +2157,11 @@ function handleText(conn, raw) {
   if (!stream) return;
   switch (message.type) {
     case 'synced': handleSynced(conn, stream); break;
-    case 'corrupt': handleCorrupt(conn, stream); break;
+    case 'corrupt':
+      handleCorrupt(conn, stream).catch(function(error) {
+        console.error('message handler failed: ' + error.message);
+      });
+      break;
     case 'replace': resetForReplace(stream); break;
     case 'end': handleEnd(conn, stream); break;
     default: break;

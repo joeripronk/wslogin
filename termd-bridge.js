@@ -63,6 +63,20 @@ function ensureLogDir(username) {
   if (dfacl.status !== 0) console.error('setfacl default acl on log dir for ' + username + ' failed: ' + dfacl.stderr);
 }
 
+function readFirstLine(file) {
+  var fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    var buffer = Buffer.alloc(64 * 1024);
+    var read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    var text = buffer.toString('utf8', 0, read);
+    var newline = text.indexOf('\n');
+    return newline >= 0 ? text.slice(0, newline) : text;
+  } catch (e) { return null; } finally {
+    if (fd != null) { try { fs.closeSync(fd); } catch (e) {} }
+  }
+}
+
 function termdSpawn(username, sessioncookie, cols, rows, meta, cb) {
   ensureTermdDir(username);
   var u = deps.lookupUser(username);
@@ -92,7 +106,8 @@ function termdSpawn(username, sessioncookie, cols, rows, meta, cb) {
   var header = function () {
     var d;
     try {
-      var line = fs.readFileSync(logfile, 'utf8').split('\n')[0];
+      var line = readFirstLine(logfile);
+      if (line == null) return null;
       d = JSON.parse(line);
     } catch (e) { return null; }
     if (!d || d.c !== 4) return null;
@@ -153,6 +168,7 @@ function termdList(username, cb) {
 function termdSnapshot(username, id, cb) {
   var ws = new WebSocket('ws+unix://' + termdSockPath(username, id));
   var snap = '';
+  var snapshotSeen = false;
   var cols = 80, rows = 24;
   var done = false;
   var settle = null;
@@ -161,12 +177,12 @@ function termdSnapshot(username, id, cb) {
     done = true;
     if (settle) clearTimeout(settle);
     try { ws.close(); } catch (e) {}
-    cb(snap ? { serialized: snap, cols: cols, rows: rows } : null);
+    cb(snapshotSeen ? { serialized: snap, cols: cols, rows: rows } : null);
   };
   var timer = setTimeout(finish, 2000);
   ws.on('open', function () { ws.send('\x00' + JSON.stringify({ cmd: 'attach', id: id, view: true })); });
   var settleOn = function () {
-    if (!snap) return;
+    if (!snapshotSeen) return;
     if (settle) clearTimeout(settle);
     settle = setTimeout(function () { clearTimeout(timer); finish(); }, 250);
   };
@@ -175,7 +191,7 @@ function termdSnapshot(username, id, cb) {
     var kind = String.fromCharCode(m[0]);
     var body = m.slice(1).toString('utf8');
     if (kind === '\x01') {
-      snap += body;
+      if (!snapshotSeen) { snap = body; snapshotSeen = true; }
       if (settle) clearTimeout(settle);
       settle = setTimeout(function () { clearTimeout(timer); finish(); }, 250);
       return;
@@ -183,12 +199,12 @@ function termdSnapshot(username, id, cb) {
     try {
       var j = JSON.parse(body);
       if (j.cmd === 'attached') { cols = j.cols; rows = j.rows; }
-      else if (j.cmd === 'resize' && snap) {
+      else if (j.cmd === 'resize' && snapshotSeen) {
         // a live resize landing during the settle window is already baked
         // into the collected snapshot, so the geometry must follow it
         cols = j.cols; rows = j.rows;
         settleOn();
-      } else if (j.cmd === 'b64' && snap) {
+      } else if (j.cmd === 'b64' && snapshotSeen) {
         // binary output landing after the snapshot cannot be embedded in
         // this collector's string contract (the browser picker writes the
         // string as utf8, which would corrupt the bytes); the daemon's

@@ -148,6 +148,26 @@ function validSize(cols, rows) {
   return Number.isInteger(cols) && Number.isInteger(rows) && cols >= 1 && cols <= 4000 && rows >= 1 && rows <= 1000;
 }
 
+function readFirstLine(file) {
+  var fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    var buffer = Buffer.alloc(64 * 1024);
+    var read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    var text = buffer.toString('utf8', 0, read);
+    var newline = text.indexOf('\n');
+    return newline >= 0 ? text.slice(0, newline) : text;
+  } catch (e) { return null; } finally {
+    if (fd != null) { try { fs.closeSync(fd); } catch (e) {} }
+  }
+}
+
+function titlePreamble(title) {
+  if (!title) return '';
+  var text = String(title).replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+  return text ? '\x1b]0;' + text + '\x07' : '';
+}
+
 // Per-connection output gate for the attach handshake. A snapshot is taken
 // from the asynchronous xterm model, while live pty chunks are broadcast
 // immediately, so a chunk arriving during the snapshot would otherwise reach
@@ -179,7 +199,8 @@ function createSnapshotGate(send) {
     // the last frame the hold is still sitting on, without consuming it;
     // sendSnapshot uses it to notice a resize that landed during the hold
     peek: function () { return backlog.length ? backlog[backlog.length - 1] : null; },
-    discard: function () { holding = false; backlog = []; generation++; }
+    discard: function () { holding = false; backlog = []; generation++; },
+    isCurrent: function (token) { return token === generation; }
   };
 }
 
@@ -438,7 +459,10 @@ function runSession(cols, rows) {
       inputHandler._onColor.event(function (events) { applyColorEvents(osc, events); });
     }
   } catch (e) {}
-  term.onTitleChange(function (t) { session.title = t; });
+  // keep the last non-empty title: apps clear it with an empty OSC 0 on
+  // exit, but the browser tab (and the snapshot replay after a reconnect)
+  // should stay on the last real title instead of falling back to 'login:'
+  term.onTitleChange(function (t) { if (t) session.title = t; });
   session.term = term; session.ser = ser;
 
   var logfile = logPath(id);
@@ -496,6 +520,7 @@ function runSession(cols, rows) {
     // queue in write order), so it is the barrier: serialize there, when
     // the model matches everything already broadcast.
     term.write('', function () {
+      if (!conn.gate.isCurrent(token)) return;
       // a resize that landed during the hold is already baked into the
       // snapshot (the model resizes at once); use its geometry for the
       // handshake so the client sees the resize before the repaint, the
@@ -518,10 +543,10 @@ function runSession(cols, rows) {
       // replays the palette and fg/bg/cursor settings the live stream had set
       // a throw must not take the daemon down: this callback runs outside
       // any message-handler catch, and serializeSession reads private api
-      var frame;
-      try {
-        if (conn.ws.readyState === 1) frame = '\u0001' + oscPreamble(osc) + serializeSession();
-      } catch (e) {
+        var frame;
+        try {
+          if (conn.ws.readyState === 1) frame = '\u0001' + titlePreamble(session.title) + oscPreamble(osc) + serializeSession();
+        } catch (e) {
         console.error('termd: snapshot failed: ' + e.message);
       }
       try {
@@ -856,6 +881,8 @@ var viewTerm = null, viewOffset = 0;
 
 function renderView() {
   var buf = viewTerm.buffer.active;
+  var maxOff = Math.max(0, buf.length - viewTerm.rows);
+  viewOffset = Math.min(maxOff, Math.max(0, viewOffset));
   var end = buf.length - viewOffset;
   var start = Math.max(0, end - viewTerm.rows);
   var lines = [];
@@ -986,7 +1013,9 @@ function clientNew() {
         var log = process.env.TERMD_LOG || sessionLogPath(marker)
           || path.join(entry.dir, 'sess-' + entry.id + '.jsonl');
         try {
-          var d = JSON.parse(fs.readFileSync(log, 'utf8').split('\n')[0]);
+          var firstLine = readFirstLine(log);
+          if (firstLine == null) return false;
+          var d = JSON.parse(firstLine);
           if (!d || d.c !== 4) return false;
           var m = JSON.parse(d.d);
           // the session_dir log path does not depend on the entry, so
@@ -1066,7 +1095,10 @@ function clientPing() {
   var tries = 0;
   var poll = function () {
     var d = null;
-    try { d = JSON.parse(fs.readFileSync(logfile, 'utf8').split('\n')[0]); } catch (e) {}
+    try {
+      var firstLine = readFirstLine(logfile);
+      if (firstLine != null) d = JSON.parse(firstLine);
+    } catch (e) {}
     if (!d || d.c !== 4) {
       if (tries++ < 40) { setTimeout(poll, 250); return; }
       fail('daemon did not write its log header');

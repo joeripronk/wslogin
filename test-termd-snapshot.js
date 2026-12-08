@@ -70,6 +70,7 @@ t.g.deliver('dropped');
 t.g.discard();
 t.g.release('STALE', tok3);
 assert.deepStrictEqual(t.sent, [], 'release after discard is ignored');
+assert.strictEqual(t.g.isCurrent(tok3), false);
 
 // discard() (connection closed mid-handshake) drops the backlog and stops
 // holding; nothing is delivered afterwards

@@ -69,8 +69,9 @@ function escapeRegExp(text) {
 
 // Matches a relative path against a template and returns the placeholder
 // values, or null. Only simple <name> placeholders can be captured.
-function match(template, relative, names) {
-  var source = String(template);
+var matchCache = new Map();
+var MATCH_CACHE_MAX = 100;
+function compileMatcher(source, names) {
   var pattern = '^';
   var captured = [];
   var re = /<%date\s+[^>]+>|<([A-Za-z_][A-Za-z0-9_]*)>/g;
@@ -88,11 +89,24 @@ function match(template, relative, names) {
     last = re.lastIndex;
   }
   pattern += escapeRegExp(source.slice(last)) + '$';
-  var result = new RegExp(pattern).exec(relative);
+  return {regex: new RegExp(pattern), captured: captured};
+}
+function match(template, relative, names) {
+  var source = String(template);
+  var cacheKey = source + '\n' + (names ? names.join(',') : '');
+  if (!matchCache.has(cacheKey)) {
+    if (matchCache.size >= MATCH_CACHE_MAX) {
+      matchCache.delete(matchCache.keys().next().value);
+    }
+    matchCache.set(cacheKey, compileMatcher(source, names));
+  }
+  var compiled = matchCache.get(cacheKey);
+  if (!compiled) return null;
+  var result = compiled.regex.exec(relative);
   if (!result) return null;
   var values = {};
-  for (var i = 0; i < captured.length; i++) {
-    values[captured[i]] = result[i + 1];
+  for (var i = 0; i < compiled.captured.length; i++) {
+    values[compiled.captured[i]] = result[i + 1];
   }
   return values;
 }

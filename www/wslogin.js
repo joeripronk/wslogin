@@ -240,6 +240,7 @@ var otherTheme = {
   brightWhite: '#eff0eb'
 };
 var isBaseTheme = true;
+var lastTerminalTitle = null;
 
 var term = new window.Terminal({
   theme: baseTheme,
@@ -251,7 +252,10 @@ var term = new window.Terminal({
   fontSize: 14
 });
 term.onTitleChange(function (title) {
-  document.title = title;
+  if (title) {
+    lastTerminalTitle = title;
+  }
+  document.title = title || lastTerminalTitle || 'login:';
 })
 term.onData(function (data) {
   if (!viewonly && socket && socket.readyState==1) socket.send('\1'+data);
@@ -444,6 +448,7 @@ function showLoginForm() {
   }
   LoginForm.status("please login");
   LoginForm.focus();
+  document.title = lastTerminalTitle || 'login:';
 }
 var pickerdiv=document.getElementById('picker');
 var pickerTerms=[];
@@ -663,6 +668,7 @@ function onmessage(message) {
           terminaldiv.style.display="block";
           clearFormstatus();
           loginform.style.display="none";
+          if (lastTerminalTitle) document.title = lastTerminalTitle;
           term.focus();
           setTimeout(function () {term.scrollToBottom();},200);
           if (viewonly||shared) applyScaling();
@@ -679,6 +685,7 @@ function onmessage(message) {
           terminaldiv.style.display="block";
           clearFormstatus();
           loginform.style.display="none";
+          if (lastTerminalTitle) document.title = lastTerminalTitle;
           terminaldiv.style.display="block";
           term.refresh(0,term.rows-1);
           term.focus();
@@ -703,6 +710,7 @@ function onmessage(message) {
           term.refresh(0,term.rows-1);
           clearFormstatus();
           loginform.style.display="none";
+          if (lastTerminalTitle) document.title = lastTerminalTitle;
           term.focus();
           resizeScreen();
           break;;
