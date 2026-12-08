@@ -112,8 +112,11 @@ var MAX_TAIL_CACHE = 4 * 1024 * 1024;
 // state per file keeps the hot path cheap: pure growth only hashes the new
 // bytes; a shrink or a same-size change invalidates the state and the whole
 // file is hashed again, so a rewrite is still detected.
-async function hashFileStream(file, states) {
-  var stat = await fs.promises.stat(file);
+async function hashFileStream(file, states, knownStat) {
+  // knownStat comes from the scan that queued this upload: reusing it saves a
+  // stat, and a file rewritten since then cannot slip through because the
+  // exact byte count is verified below
+  var stat = knownStat || await fs.promises.stat(file);
   var state = states ? states.get(file) : null;
   var hash;
   var tailStart = 0;
@@ -127,8 +130,18 @@ async function hashFileStream(file, states) {
   var delta = stat.size - tailStart;
   var tail = delta > 0 && delta <= MAX_TAIL_CACHE
     ? await readRange(file, tailStart, stat.size) : null;
+  var read = tail ? tail.length : await hashFileRange(file, tailStart,
+    stat.size, hash);
+  if (read !== delta) {
+    // the file shrank or was rewritten while being read: the hash covers
+    // fewer bytes than the announced size would claim, and the rolling state
+    // no longer matches the file. Drop it and let the retry start over.
+    if (states) states.delete(file);
+    var error = new Error('file changed while hashing');
+    error.retryable = true;
+    throw error;
+  }
   if (tail) hash.update(tail);
-  else await hashFileRange(file, tailStart, stat.size, hash);
   rememberHashState(states, file, hash, stat.size, stat.mtimeMs);
   return {size: stat.size, sha256: hash.copy().digest('hex'),
     tail: tail ? {start: tailStart, data: tail} : null};
@@ -227,6 +240,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
         resolve();
         return;
       }
+      startMonitor(conn);
       conn.drainWaiters.push(resolve);
     });
   }
@@ -236,6 +250,65 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     var waiters = conn.drainWaiters;
     conn.drainWaiters = [];
     for (var i = 0; i < waiters.length; i++) waiters[i]();
+  }
+
+  // Parks a pump that has nothing it can send right now until a reply, a new
+  // stream or a failure wakes it; the timeout only guards a missed wake.
+  function waitPump(conn, ms) {
+    return new Promise(function(resolve) {
+      if (conn.dead) { resolve(); return; }
+      var timer = setTimeout(done, ms);
+      if (timer.unref) timer.unref();
+      function done() {
+        clearTimeout(timer);
+        var i = conn.pumpWaiters.indexOf(done);
+        if (i >= 0) conn.pumpWaiters.splice(i, 1);
+        resolve();
+      }
+      conn.pumpWaiters.push(done);
+    });
+  }
+
+  function wakePump(conn) {
+    if (!conn.pumpWaiters.length) return;
+    var waiters = conn.pumpWaiters;
+    conn.pumpWaiters = [];
+    for (var i = 0; i < waiters.length; i++) waiters[i]();
+  }
+
+  // The send-buffer monitor only has work while a stream is active or a pump
+  // is parked on the buffer: run it then and stop it when the connection goes
+  // idle, instead of ticking 20 times a second forever.
+  function startMonitor(conn) {
+    if (conn.monitor || conn.dead) return;
+    conn.monitor = setInterval(function() {
+      if (conn.dead) { stopMonitor(conn); return; }
+      if (conn.ws.bufferedAmount > highWaterMark) {
+        if (!conn.saturated) {
+          conn.saturated = true;
+          maybeConnect();
+        }
+      } else {
+        wakeDrain(conn);
+        if (conn.saturated && conn.ws.bufferedAmount < lowWaterMark) {
+          conn.saturated = false;
+          schedulePending();
+        }
+      }
+    }, 50);
+    if (conn.monitor.unref) conn.monitor.unref();
+  }
+
+  function stopMonitor(conn) {
+    if (!conn.monitor) return;
+    clearInterval(conn.monitor);
+    conn.monitor = null;
+  }
+
+  function stopMonitorIfIdle(conn) {
+    if (conn.streams.size === 0 && conn.drainWaiters.length === 0) {
+      stopMonitor(conn);
+    }
   }
 
   function makeError(message) {
@@ -262,6 +335,8 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
   function failStream(conn, stream, error) {
     if (stream.settled) return;
     conn.streams.delete(stream.id);
+    stopMonitorIfIdle(conn);
+    wakePump(conn);
     stream.settled = true;
     clearStreamTimer(stream);
     if (stream.reader && stream.reader.return) {
@@ -276,8 +351,9 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     if (conn.dead) return;
     conn.dead = true;
     conn.open = false;
-    if (conn.monitor) clearInterval(conn.monitor);
+    stopMonitor(conn);
     wakeDrain(conn);
+    wakePump(conn);
     var index = connections.indexOf(conn);
     if (index >= 0) connections.splice(index, 1);
     var failure = error || new Error('connection closed');
@@ -322,6 +398,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     }
     if (message.synced === true) {
       conn.streams.delete(stream.id);
+      stopMonitorIfIdle(conn);
       stream.settled = true;
       stream.phase = 'synced';
       clearStreamTimer(stream);
@@ -362,6 +439,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     } catch (error) {
       return;
     }
+    wakePump(conn);
     if (message.id == null) {
       if (message.type == 'error') failConnection(conn, makeError(message));
       return;
@@ -374,6 +452,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
     }
     if (message.type != 'ok' && message.type != 'error') return;
     conn.streams.delete(message.id);
+    stopMonitorIfIdle(conn);
     stream.settled = true;
     clearStreamTimer(stream);
     if (message.type == 'ok') {
@@ -398,7 +477,8 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
         dead: false,
         saturated: false,
         pumpRunning: false,
-        drainWaiters: []
+        drainWaiters: [],
+        pumpWaiters: []
       };
       var opened = false;
       var released = false;
@@ -416,26 +496,6 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
         // caller resyncs it and re-announces every present log.
         var firstLive = !hasLiveConnection();
         connections.push(conn);
-        // Watch the send buffer so a slow receiver is detected even while a
-        // send is waiting, and extra connections can be opened.
-        conn.monitor = setInterval(function() {
-          if (conn.dead) return;
-          if (conn.ws.bufferedAmount > highWaterMark) {
-            if (!conn.saturated) {
-              conn.saturated = true;
-              maybeConnect();
-            }
-          } else {
-            // the pump may be parked waiting for the send buffer to drain:
-            // wake it instead of letting it poll
-            wakeDrain(conn);
-            if (conn.saturated && conn.ws.bufferedAmount < lowWaterMark) {
-              conn.saturated = false;
-              schedulePending();
-            }
-          }
-        }, 50);
-        if (conn.monitor.unref) conn.monitor.unref();
         resolve(conn);
         schedulePending();
         if (firstLive && onReconnect) {
@@ -569,10 +629,26 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
           progressed = true;
         }
         if (!readable) break;
-        if (!progressed) await delay(2);
+        if (!progressed) {
+          if (conn.ws.bufferedAmount > highWaterMark) {
+            // the buffer filled mid-pass: wait for it to drain (this also
+            // starts the monitor) rather than for a reply
+            await waitDrain(conn);
+            continue;
+          }
+          // a cached tail ready for sending is worth an immediate re-pass;
+          // otherwise wait for the next message/stream instead of polling
+          var ready = false;
+          conn.streams.forEach(function(s) {
+            if (s.tail && s.start >= s.tail.start
+                && s.start < s.tail.start + s.tail.data.length) ready = true;
+          });
+          if (!ready) await waitPump(conn, 250);
+        }
       }
     } finally {
       conn.pumpRunning = false;
+      stopMonitorIfIdle(conn);
     }
   }
 
@@ -593,6 +669,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
       stream.start = stream.offset;
       stream.phase = 'streaming';
     }
+    wakePump(conn);
     pump(conn);
   }
 
@@ -786,7 +863,7 @@ function createTransport(target, ca, identity, maxConnections, highWaterMark,
       var conn = list[j];
       conn.dead = true;
       conn.open = false;
-      if (conn.monitor) clearInterval(conn.monitor);
+      stopMonitor(conn);
       try { conn.ws.close(); } catch (ignored) {}
     }
   }
@@ -920,7 +997,7 @@ function createUploader(config, options) {
     try {
       var info;
       try {
-        info = await hashFileStream(job.file, state.hashStates);
+        info = await hashFileStream(job.file, state.hashStates, job.stat);
       } catch (error) {
         if (error.code == 'ENOENT') {
           debugLog('skipping missing ' + job.file);
@@ -1201,7 +1278,11 @@ function createSessionWatcher(sessionDir, onEvent, onError) {
         await walk(full, rel);
       } else if (item.isFile() && item.name.endsWith(LOG_SUFFIX)
           && !item.name.endsWith('.meta.json')) {
-        watchFile(full, rel);
+        // linux inotify already reports child writes on the directory watch,
+        // so a per-file watch would only double the descriptors; kqueue-based
+        // platforms need the file watch because their dir watch is silent
+        // about file contents
+        if (process.platform !== 'linux') watchFile(full, rel);
       }
     }
   }
@@ -1390,6 +1471,7 @@ async function run(config, options) {
           if (seen.get(centry.file) == cstamp) continue;
           if (!centry.finished && !uploadActive) continue;
           seen.set(centry.file, cstamp);
+          centry.stat = cstat;
           scheduleUpload(centry);
         }
         if (!fullScanNeeded) return;
@@ -1434,6 +1516,7 @@ async function run(config, options) {
         if (seen.get(entry.file) == stamp) continue;
         if (!entry.finished && !uploadActive) continue;
         seen.set(entry.file, stamp);
+        entry.stat = stat;
         scheduleUpload(entry);
       }
       seen.forEach(function(value, file) {

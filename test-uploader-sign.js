@@ -74,6 +74,10 @@ wss.on('connection', function (ws) {
     }
     if (message.type === 'end') {
       const stream = seen[message.id];
+      // An optimistic append can put the tail and end on the wire before a
+      // 'synced' reply is read; the stream is settled then. receiver.js
+      // ignores frames for settled streams, so the fixture does too.
+      if (!stream) return;
       const content = Buffer.concat(stream.data);
       assert.strictEqual(content.length, stream.announce.size, 'end size');
       assert.strictEqual(sha256Of(content), stream.announce.sha256, 'end sha256');
