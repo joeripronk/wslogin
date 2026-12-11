@@ -569,8 +569,6 @@ function scheduleReconnect() {
 }
 function onclose(connection) {
   if(connected) {
-    //  console.log('connection closed');
-    term.write("\r\nConnection closed         \r\n");
     connected=false;
     authenticated=false;
     loginform.style.display="none";

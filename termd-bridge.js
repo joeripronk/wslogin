@@ -29,24 +29,76 @@ function termdSockPath(username, id) {
   return path.join(termdDir(username), id + '.sock');
 }
 
+// Helper commands (setfacl, the per-user mkdir) run asynchronously with a
+// timeout instead of spawnSync: a lost child-exit event in libuv hung the
+// whole daemon in spawnSync's nested loop on the first login after boot
+// (the child was already a zombie, the event never arrived, and only a
+// restart recovered). Async keeps the event loop serving, and the timeout
+// bounds the damage when the event is lost again.
+var HELPER_TIMEOUT_MS = 10000;
+function runHelper(cmd, args, cb) {
+  var child;
+  try {
+    child = deps.spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  } catch (e) {
+    cb({ status: null, error: e, stderr: '' });
+    return;
+  }
+  var stderr = '';
+  if (child.stderr) child.stderr.on('data', function (chunk) {
+    if (stderr.length < 65536) stderr += chunk.toString('utf8').slice(0, 65536 - stderr.length);
+  });
+  var done = false;
+  var finish = function (result) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    result.stderr = (result.stderr || '') + stderr;
+    cb(result);
+  };
+  var timer = setTimeout(function () {
+    try { child.kill('SIGKILL'); } catch (e) {}
+    finish({ status: null, timedOut: true });
+  }, HELPER_TIMEOUT_MS);
+  child.on('error', function (e) { finish({ status: null, error: e }); });
+  child.on('exit', function (code, signal) { finish({ status: code, signal: signal }); });
+}
+
 // Directory layout: the base is owned by
 // the service user with the session user ACL-granted +wx, the per-user
-// directory is created by (and owned by) the user and inherits the
-// default ACL that keeps the service user in.
-function ensureTermdDir(username) {
+// directory is created (as the service user, then handed to the user) and
+// inherits the base default ACL that keeps the service user in.
+// The ACLs are per-boot state in /run, so a user is prepared once per
+// process lifetime: repeat logins skip the helper forks entirely.
+var termd_ready = Object.create(null);
+function ensureTermdDir(username, cb) {
   var base = deps.termdBase;
   try { fs.mkdirSync(base, { recursive: true, mode: 0o755 }); } catch (e) {}
-  var bacl = deps.spawnSync('setfacl', ['-d', '-m', 'u:' + deps.wsloginUser + ':rwx', base]);
-  if (bacl.status !== 0) {
-    console.error('setfacl defaults on ' + base + ' for ' + deps.wsloginUser + ' failed: ' + bacl.stderr);
-  }
-  // '+wx' (add entry, keep mask) is rejected as EINVAL by setfacl 2.3.x on
-  // tmpfs; set the entry and the mask explicitly so the session user can
-  // create and traverse his socket dir
-  var uacl = deps.spawnSync('setfacl', ['-m', 'u:' + username + ':rwx,m::rwx', base]);
-  if (uacl.status !== 0) console.error('setfacl ' + base + ' for ' + username + ' failed: ' + uacl.stderr);
-  var mk = deps.runAs(username, ['mkdir', '-p', termdDir(username)]);
-  if (mk.status !== 0) console.error('mkdir ' + termdDir(username) + ' as ' + username + ' failed: ' + mk.stderr);
+  if (termd_ready[username]) { cb(); return; }
+  // one setfacl call sets both the user's access entry (the mask is set
+  // explicitly: '+wx' is rejected as EINVAL by setfacl 2.3.x on tmpfs) and
+  // the base default ACL that keeps the service user in
+  runHelper('setfacl', ['-m', 'u:' + username + ':rwx,m::rwx',
+    '-m', 'd:u:' + deps.wsloginUser + ':rwx', base], function (acl) {
+    if (acl.status !== 0) console.error('setfacl ' + base + ' for ' + username + ' failed: ' + acl.stderr);
+    var dir = termdDir(username);
+    var u = deps.lookupUser(username);
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o750 });
+      var stat = fs.statSync(dir);
+      if (u && u.uid != null && stat.uid !== u.uid) {
+        // the service umask masks the inherited ACL, so restore the mask
+        // before handing the dir to the user; afterwards only the user
+        // could change it
+        fs.chmodSync(dir, 0o770);
+        fs.chownSync(dir, u.uid, u.gid);
+      }
+      termd_ready[username] = true;
+    } catch (e) {
+      console.error('cannot prepare ' + dir + ': ' + e.message);
+    }
+    cb();
+  });
 }
 
 // The session log dir of a user: created by wslogin (so it lives in
@@ -54,13 +106,27 @@ function ensureTermdDir(username) {
 // ACL-granted rwx (daemons started by the user write the recording
 // there) and a default ACL that keeps the service user rw on the logs
 // (tailer, finish rename) and their dir.
-function ensureLogDir(username) {
-  var dir = path.dirname(deps.sessionLogPath(username, 'x'));
+// Like the termd registry, the ACLs are prepared once per user.
+var log_ready = Object.create(null);
+function ensureLogDir(username, cb) {
+  var dir;
+  try {
+    dir = path.dirname(deps.sessionLogPath(username, 'x'));
+  } catch (e) {
+    cb(e);
+    return;
+  }
+  if (log_ready[username]) { cb(); return; }
   try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
-  var dacl = deps.spawnSync('setfacl', ['-m', 'u:' + username + ':rwx', dir]);
-  if (dacl.status !== 0) console.error('setfacl log dir for ' + username + ' failed: ' + dacl.stderr);
-  var dfacl = deps.spawnSync('setfacl', ['-d', '-m', 'u:' + deps.wsloginUser + ':rw', dir]);
-  if (dfacl.status !== 0) console.error('setfacl default acl on log dir for ' + username + ' failed: ' + dfacl.stderr);
+  runHelper('setfacl', ['-m', 'u:' + username + ':rwx',
+    '-m', 'd:u:' + deps.wsloginUser + ':rw', dir], function (acl) {
+    if (acl.status !== 0) {
+      console.error('setfacl log dir for ' + username + ' failed: ' + acl.stderr);
+    } else {
+      log_ready[username] = true;
+    }
+    cb();
+  });
 }
 
 function readFirstLine(file) {
@@ -78,11 +144,23 @@ function readFirstLine(file) {
 }
 
 function termdSpawn(username, sessioncookie, cols, rows, meta, cb) {
-  ensureTermdDir(username);
   var u = deps.lookupUser(username);
   if (!u) { cb(new Error('user ' + username + ' not found')); return; }
-  var logfile = deps.sessionLogPath(username, sessioncookie);
-  ensureLogDir(username);
+  var logfile;
+  try {
+    logfile = deps.sessionLogPath(username, sessioncookie);
+  } catch (e) {
+    cb(e);
+    return;
+  }
+  ensureTermdDir(username, function () {
+    ensureLogDir(username, function () {
+      spawnTermd(u, logfile, username, sessioncookie, cols, rows, meta, cb);
+    });
+  });
+}
+
+function spawnTermd(u, logfile, username, sessioncookie, cols, rows, meta, cb) {
   var prefix = deps.userRunPrefix(username);
   var args = ['env',
     'HOME=' + u.home, 'USER=' + username, 'LOGNAME=' + username,
@@ -117,14 +195,19 @@ function termdSpawn(username, sessioncookie, cols, rows, meta, cb) {
       return path.basename(String(m.termd)).replace(/\.sock$/, '');
     } catch (e) { return null; }
   };
-  var tries = 0;
+  // Ramped poll: the daemon usually writes its header in tens of ms, so
+  // start fast and back off instead of paying a flat 200 ms per try; the
+  // deadline keeps the old ~10 s bound.
+  var deadline = Date.now() + 10000;
+  var delay = 25;
   var poll = function () {
     var id = header();
     if (id) { cb(null, id); return; }
-    if (tries++ > 50) { cb(new Error('termd daemon did not write its log header')); return; }
-    setTimeout(poll, 200);
+    if (Date.now() > deadline) { cb(new Error('termd daemon did not write its log header')); return; }
+    setTimeout(poll, delay);
+    delay = Math.min(delay * 2, 200);
   };
-  setTimeout(poll, 200);
+  poll();
 }
 
 function probeSock(sockPath, cb) {

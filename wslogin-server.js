@@ -242,7 +242,7 @@ function lookupUser(username) {
       var f = lines[i].split(':');
       if (f[0] === username) {
         return { home: f[5] || ('/home/' + username), shell: f[6] || '/bin/bash',
-          uid: parseInt(f[2], 10) };
+          uid: parseInt(f[2], 10), gid: parseInt(f[3], 10) };
       }
     }
   } catch (error) {}
@@ -279,8 +279,8 @@ var termd_command = config.termd_command
 var termd = require('./termd-bridge');
 termd.init({
   termdBase: termd_base, termdCommand: termd_command, nodeCommand: process.execPath,
-  wsloginUser: WSLOGIN_USER, runAs: run_as, spawnSync: spawnSync, lookupUser: lookupUser,
-  userRunPrefix: user_run_prefix, sessionLogPath: session_log_path
+  wsloginUser: WSLOGIN_USER, runAs: run_as, spawn: spawn, spawnSync: spawnSync,
+  lookupUser: lookupUser, userRunPrefix: user_run_prefix, sessionLogPath: session_log_path
 });
 console.log("termd mode: dir=" + termd_base + " command=" + termd_command);
 // The tailer is the last record of a finished log (c=5). Its payload records
@@ -588,15 +588,14 @@ function termd_adopt_cli(username, meta) {
     // create the session log dir with the ACLs termdSpawn gives wslogin
     // sessions: the daemon writes its recording in session_dir when the
     // dir is there and writable for it, and the reconnect token sidecar
-    // needs it now that the session is wslogin's to manage. session_log_path
-    // throws on an unsafe template, and this runs in a probe callback -
-    // an uncaught throw there would take down the server
-    try { termd.ensureLogDir(username); } catch (e) {
-      console.error("cannot prepare the log dir for "+username+": "+e.message);
-    }
-    save_reconnect_token(username, sessioncookie);
-    console.log("adopted cli termd session "+sessioncookie+" for "+username);
-    notifyPickers(username);
+    // needs it now that the session is wslogin's to manage. The ACLs are
+    // best-effort (async, bounded): adoption continues without them.
+    termd.ensureLogDir(username, function (error) {
+      if (error) console.error("cannot prepare the log dir for "+username+": "+error.message);
+      save_reconnect_token(username, sessioncookie);
+      console.log("adopted cli termd session "+sessioncookie+" for "+username);
+      notifyPickers(username);
+    });
   });
 }
 
@@ -794,8 +793,6 @@ function finish_interrupted_sessions() {
   }
   walk(session_dir, '');
 }
-finish_interrupted_sessions();
-termd_scan();
 var wwwdir = "www"; 
 
 var playback = null;
@@ -1241,6 +1238,12 @@ server.listen(webSocketsServerPort, function() {
   console.log("Server is listening on port "
     + webSocketsServerPort
     + (httpsServer ? (allow_http ? " (http and https)" : " (https only)") : "") + ".");
+  // Rebuild sessions from disk only once the listener is up: the scan is
+  // synchronous (it can hash finished logs), so it must not delay binding
+  // the port after a restart. Connections queued meanwhile wait in the
+  // listen backlog.
+  finish_interrupted_sessions();
+  termd_scan();
 });
 
 /**
